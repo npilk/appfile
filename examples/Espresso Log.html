@@ -1,0 +1,1068 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Espresso Log</title>
+<meta name="theme-color" content="#f4efe8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17130f" media="(prefers-color-scheme: dark)">
+<script id="appfile-script">
+/*! AppFile v0.1.0: turns a single HTML file into a document that saves itself.
+ *
+ * Add one tag to a tool:   <script src="appfile.js">   (in <head>, before the tool's own scripts)
+ * (This file never contains a closing script tag, so it can also be pasted inline into a page as-is.)
+ *
+ * - Inputs, selects and textareas are saved automatically. Opt out with data-nosave;
+ *   opt other elements (e.g. contenteditable) in with data-save. Passwords are never saved.
+ * - Tool data that isn't a form field: AppFile.get(key, fallback) / AppFile.set(key, value).
+ * - Save writes a new copy of the page: current input values are written into the HTML,
+ *   tool data goes in a JSON block, and this script is inlined so the file stands alone.
+ * - Chrome/Edge: pick the file once per session, then changes save automatically.
+ *   Other browsers: Save downloads a copy; unsaved changes are kept (encrypted) in the browser.
+ *
+ * Rule for tool code: render by *replacing* content (container.innerHTML = ...), not appending,
+ * because the saved page already contains whatever was on screen.
+ */
+(function appfile() {
+  /* Notes for AI assistants (and anyone) writing or editing a tool that uses AppFile.
+   * This comment is inside the function so it travels with every saved file. Full guide: docs/LLM-GUIDE.md.
+   *
+   * - On Save, the page is written as it looks now; when the file reopens, the tool's scripts run again on top
+   *   of that. So: render by replacing (el.innerHTML = ..., replaceChildren), never by appending; compute
+   *   derived output on startup; clear toasts/dialogs/spinners on startup.
+   * - Fixed form fields: plain inputs with an id. Lists/records: AppFile.get(key, fallback) / AppFile.set(key, value),
+   *   JSON only, one key per document. Generated inputs, filters and search boxes: data-nosave.
+   * - Call AppFile.set only for real edits, not while loading or rendering (it marks the file unsaved).
+   *   Register AppFile.on('restore', ...) at startup to re-read data and re-render after a browser draft is restored.
+   *   After setting el.value in code, dispatch an 'input' event or call AppFile.changed().
+   * - The toolbar is a sticky bar prepended to body: keep flex/grid layouts and 100vh off body itself.
+   * - Not captured: canvas pixels, iframes, shadow DOM, file inputs, state held only in JS variables.
+   * - In a saved file, #appfile-data and the input values are the person's data: keep them, and migrate shapes in
+   *   code. Don't edit #appfile-manifest. To upgrade, replace this script's contents and keep id="appfile-script".
+   * - Changing this script: keep all code inside this function (saved files inline appfile.toString()), never
+   *   write a closing script tag anywhere in it, make no network requests, keep reading format 1 files,
+   *   and change VERSION.
+   * - When designing a page to be an appfile and run this script, consider that the toolbar will be rendered 
+   *   at the top of the page. Try to avoid layouts that would lead to multiple "nested" toolbars and confuse users. 
+   *   Also consider the max-width of the toolbar content and keep page content narrower to preserve visual hierarchy.
+   */
+  'use strict';
+  if (window.AppFile) return;
+
+  const VERSION = '0.1.0';
+  const SOURCE = '(' + appfile.toString() + ')();';
+  const TRACKED = 'input, select, textarea, [data-save]';
+  const UI_ATTR = 'data-appfile-ui';
+  const NEVER_SAVED = new Set(['password', 'file', 'submit', 'button', 'reset', 'image']);
+  const HAS_FS = typeof window.showSaveFilePicker === 'function';
+
+  const ownScript = document.currentScript;
+  if (ownScript) ownScript.id = 'appfile-script';
+
+  // ---------- State ----------
+  let manifest = readJSON('appfile-manifest');      // null until the file has been saved once
+  let data = readJSON('appfile-data') || {};
+  const manifestInFile = !!manifest;
+  let dirty = false;
+  let fileHandle = null;
+  let lastSaved = null;     // { kind: 'file' | 'download', at: Date }
+  let notice = '';          // one-off status message
+  let autosaveTimer = null, draftTimer = null, saving = null, sharing = false;
+  let inBeforesave = false, setInBeforesave = false;  // AppFile.set from a beforesave handler goes into the file being written
+  const listeners = { restore: [], beforesave: [] };
+  let ui = null;
+
+  function readJSON(id) {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    try { return JSON.parse(el.textContent || 'null'); }
+    catch (e) { console.warn(`[appfile] couldn't parse #${id}`, e); return null; }
+  }
+
+  // JSON that is safe inside a <script> block: no way to close the tag early.
+  function safeJSON(value) {
+    return JSON.stringify(value, null, 2)
+      .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  }
+
+  function randomId() {
+    if (crypto.randomUUID) { try { return crypto.randomUUID(); } catch (e) {} }
+    return [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // ---------- Which elements are saved ----------
+  function isSaved(el) {
+    if (el.closest(`[${UI_ATTR}]`) || el.closest('[data-nosave]')) return false;
+    return !(el.tagName === 'INPUT' && NEVER_SAVED.has((el.type || '').toLowerCase()));
+  }
+
+  function trackedElements(root) {
+    return [...root.querySelectorAll(TRACKED)];
+  }
+
+  // Stable keys for restoring drafts: id, else name (+value for radios/checkboxes), de-duplicated.
+  function keyedElements() {
+    const seen = new Map(), out = [];
+    for (const el of trackedElements(document)) {
+      if (!isSaved(el)) continue;
+      let key = el.id ? `#${el.id}` : '';
+      if (!key && el.name) key = (el.type === 'radio' || el.type === 'checkbox') ? `@${el.name}=${el.value}` : `@${el.name}`;
+      if (!key) continue;
+      const n = seen.get(key) || 0;
+      seen.set(key, n + 1);
+      out.push([n ? `${key}~${n}` : key, el]);
+    }
+    return out;
+  }
+
+  function getValue(el) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return el.checked;
+    if (el.tagName === 'SELECT' && el.multiple) return [...el.selectedOptions].map(o => o.value);
+    if (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') return el.value;
+    return el.innerHTML; // [data-save] on contenteditable etc.
+  }
+
+  function setValue(el, v) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) el.checked = !!v;
+    else if (el.tagName === 'SELECT' && el.multiple) [...el.options].forEach(o => { o.selected = Array.isArray(v) && v.includes(o.value); });
+    else if (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') el.value = v;
+    else { el.innerHTML = v; sanitize(el); }
+  }
+
+  // Write an element's current value into its HTML (on the clone that becomes the saved file).
+  function bake(live, copy) {
+    if (live.tagName === 'INPUT') {
+      if (live.type === 'checkbox' || live.type === 'radio') copy.toggleAttribute('checked', live.checked);
+      else copy.setAttribute('value', live.value);
+    } else if (live.tagName === 'TEXTAREA') {
+      copy.textContent = live.value;
+    } else if (live.tagName === 'SELECT') {
+      const liveOpts = [...live.querySelectorAll('option')], copyOpts = [...copy.querySelectorAll('option')];
+      liveOpts.forEach((o, i) => copyOpts[i] && copyOpts[i].toggleAttribute('selected', o.selected));
+    }
+    // [data-save] elements: the clone already holds their current content.
+  }
+
+  // User-editable rich content must not be able to smuggle code into the saved file.
+  function sanitize(root) {
+    root.querySelectorAll('script, iframe, object, embed, link, meta, base').forEach(n => n.remove());
+    for (const n of [root, ...root.querySelectorAll('*')]) {
+      for (const a of [...n.attributes]) {
+        if (/^on/i.test(a.name) || (/^(href|src|xlink:href|action|formaction)$/i.test(a.name) && /^\s*javascript:/i.test(a.value))) {
+          n.removeAttribute(a.name);
+        }
+      }
+    }
+  }
+
+  // ---------- Serialize: the page as it is now, as a standalone file ----------
+  function serialize() {
+    setInBeforesave = false;
+    inBeforesave = true;
+    try { listeners.beforesave.forEach(fn => { try { fn(); } catch (e) { console.error(e); } }); }
+    finally { inBeforesave = false; }
+    const now = new Date().toISOString();
+    if (!manifest) manifest = { format: 1, id: randomId(), key: newKey(), created: now };
+    manifest.savedAt = now;
+    manifest.appfileVersion = VERSION;
+
+    const live = trackedElements(document);
+    const clone = document.documentElement.cloneNode(true);
+    const copies = trackedElements(clone);
+    if (live.length !== copies.length) throw new Error('Page changed during save; try again.');
+    live.forEach((el, i) => {
+      if (isSaved(el)) bake(el, copies[i]);
+      else if (el.type === 'password') copies[i].removeAttribute('value');
+    });
+    clone.querySelectorAll(`[${UI_ATTR}]`).forEach(n => n.remove());
+    clone.querySelectorAll('[data-save]').forEach(sanitize);
+
+    // Inline this script so the saved file needs nothing else.
+    let rt = clone.querySelector('#appfile-script');
+    if (!rt) { rt = document.createElement('script'); rt.id = 'appfile-script'; (clone.querySelector('head') || clone).prepend(rt); }
+    if (rt.hasAttribute('src') || !rt.textContent.trim()) {
+      const inline = document.createElement('script');
+      inline.id = 'appfile-script';
+      inline.textContent = SOURCE;
+      rt.replaceWith(inline);
+      rt = inline;
+    }
+    setBlock(clone, rt, 'appfile-manifest', manifest);
+    setBlock(clone, rt, 'appfile-data', data);
+
+    const doctype = document.doctype ? `<!DOCTYPE ${document.doctype.name}>\n` : '';
+    return doctype + clone.outerHTML;
+  }
+
+  // For serializes that don't write the file (Share, AppFile.serialize): data set in beforesave isn't saved yet.
+  function serializeUnsaved() {
+    const html = serialize();
+    if (setInBeforesave) markDirty();
+    return html;
+  }
+
+  function setBlock(clone, before, id, value) {
+    let el = clone.querySelector(`#${id}`);
+    if (!el) {
+      el = document.createElement('script');
+      el.type = 'application/json';
+      el.id = id;
+      before.parentNode.insertBefore(el, before);
+    }
+    el.textContent = safeJSON(value);
+  }
+
+  // ---------- Saving ----------
+  // Like a desktop app: the toolbar shows the file's name, and it changes only when you save under a new name.
+  function fileName() {
+    if (fileHandle) return fileHandle.name;
+    const opened = openedFileName();
+    if (opened) return opened;
+    const base = [...(document.title || '')].filter(ch => ch.charCodeAt(0) >= 32 && !'/\\:*?"<>|'.includes(ch)).join('')
+      .replace(/\s+/g, ' ').trim().replace(/^\.+/, '').slice(0, 120);
+    return `${base || 'Untitled'}.html`;
+  }
+
+  function displayName() { return fileName().replace(/\.html?$/i, ''); }
+
+  // The name of the file this page was opened from, if it's a local file.
+  function openedFileName() {
+    if (location.protocol !== 'file:') return '';
+    const last = decodeURIComponent(location.pathname.split('/').pop() || '');
+    return /\.html?$/i.test(last) ? last : '';
+  }
+
+  // Save: ask where the first time (Chrome/Edge), then keep writing to that file.
+  // Save As: always ask; the new file becomes the current one and gets its own identity.
+  async function save({ interactive = true, saveAs = false } = {}) {
+    if (saving) return saving;
+    saving = (async () => {
+      clearTimeout(autosaveTimer);
+      if (HAS_FS && (fileHandle || interactive)) {
+        try {
+          if (!fileHandle || saveAs) {
+            const handle = await window.showSaveFilePicker({
+              suggestedName: fileName(),
+              types: [{ description: 'HTML file', accept: { 'text/html': ['.html', '.htm'] } }],
+            });
+            if (saveAs) {
+              if (!fileHandle || !(await handle.isSameEntry(fileHandle))) forkIdentity();
+            } else {
+              const existing = await (await handle.getFile()).text();
+              const looksRight = !existing.trim() || (manifest && existing.includes(manifest.id)) || handle.name === openedFileName();
+              if (!looksRight && !confirm(`"${handle.name}" doesn't look like this file. Replace it anyway?`)) return false;
+            }
+            fileHandle = handle;
+          }
+          const html = serialize();
+          const w = await fileHandle.createWritable();
+          await w.write(html);
+          await w.close();
+          afterSave('file');
+          return true;
+        } catch (e) {
+          if (e.name === 'AbortError') return false;
+          console.error('[appfile]', e);
+          fileHandle = null;
+          notice = `Couldn't save to the file (${e.message})`;
+          render();
+          return false;
+        }
+      }
+      if (!interactive) return false;
+      download(serialize());
+      afterSave('download');
+      return true;
+    })();
+    try { return await saving; } finally { saving = null; }
+  }
+
+  // A saved-as copy is a new document: new ID and key, so its browser drafts never mix with the original's.
+  // The original's draft is dropped, since those changes now live in the new file.
+  function forkIdentity() {
+    if (!manifest) return;
+    clearDraft();
+    manifest = { ...manifest, id: randomId(), key: newKey(), created: new Date().toISOString() };
+  }
+
+  function afterSave(kind) {
+    dirty = false;
+    notice = '';
+    lastSaved = { kind, at: new Date() };
+    if (kind === 'file') clearDraft();
+    else writeDraft(manifest.savedAt); // the original file is still older; keep its changes recoverable
+    render();
+  }
+
+  function download(html) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    a.download = fileName();
+    a.setAttribute(UI_ATTR, '');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  async function share() {
+    if (sharing) return; // the share sheet is still open
+    sharing = true;
+    const file = new File([serializeUnsaved()], fileName(), { type: 'text/html' });
+    try { await navigator.share({ files: [file], title: displayName() }); }
+    catch (e) { if (e.name !== 'AbortError') { notice = `Couldn't share (${e.message})`; render(); } }
+    finally { sharing = false; }
+  }
+
+  function canShareFiles() {
+    try { return !!navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.html', { type: 'text/html' })] }); }
+    catch (e) { return false; }
+  }
+
+  // ---------- Drafts: unsaved changes kept in this browser, encrypted with a key stored in the file ----------
+  // Browsers let every local file share one storage area, so another HTML file could read plain drafts.
+  function newKey() { return b64encode(crypto.getRandomValues(new Uint8Array(32))); }
+  function draftsEnabled() { return manifestInFile && manifest && manifest.key && crypto.subtle && storageOK(); }
+  function storageOK() { try { return !!window.localStorage; } catch (e) { return false; } }
+  function draftKey() { return `appfile-draft:${manifest.id}`; }
+
+  function b64encode(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64decode(str) { return Uint8Array.from(atob(str), c => c.charCodeAt(0)); }
+  function aesKey() { return crypto.subtle.importKey('raw', b64decode(manifest.key), 'AES-GCM', false, ['encrypt', 'decrypt']); }
+
+  async function writeDraft(savedAt) {
+    if (!draftsEnabled()) return;
+    try {
+      const values = {};
+      for (const [key, el] of keyedElements()) values[key] = getValue(el);
+      const payload = { savedAt: savedAt || new Date().toISOString(), values, data };
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(), new TextEncoder().encode(JSON.stringify(payload)));
+      localStorage.setItem(draftKey(), JSON.stringify({ iv: b64encode(iv), ct: b64encode(new Uint8Array(ct)) }));
+    } catch (e) { console.warn('[appfile] draft not saved', e); }
+  }
+
+  async function readDraft() {
+    if (!draftsEnabled()) return null;
+    try {
+      const raw = localStorage.getItem(draftKey());
+      if (!raw) return null;
+      const { iv, ct } = JSON.parse(raw);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(iv) }, await aesKey(), b64decode(ct));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch (e) { console.warn('[appfile] draft unreadable', e); return null; }
+  }
+
+  function clearDraft() { try { if (manifest) localStorage.removeItem(draftKey()); } catch (e) {} }
+
+  async function restoreDraft() {
+    const draft = await readDraft();
+    if (!draft || !(draft.savedAt > (manifest.savedAt || ''))) return;
+    const byKey = new Map(keyedElements());
+    for (const [key, v] of Object.entries(draft.values || {})) {
+      const el = byKey.get(key);
+      if (!el) continue;
+      setValue(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    data = draft.data || {};
+    listeners.restore.forEach(fn => { try { fn(); } catch (e) { console.error(e); } });
+    dirty = true;
+    notice = 'Restored unsaved changes';
+    render();
+  }
+
+  // ---------- Change tracking ----------
+  function markDirty() {
+    dirty = true;
+    notice = '';
+    render();
+    if (fileHandle) { clearTimeout(autosaveTimer); autosaveTimer = setTimeout(() => save({ interactive: false }), 700); }
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => writeDraft(), 250);
+  }
+
+  function onEdit(e) {
+    const el = e.target;
+    if (el && el.closest && el.matches && (el.matches(TRACKED) || el.closest('[data-save]')) && isSaved(el.closest('[data-save]') || el)) markDirty();
+  }
+
+  // ---------- Toolbar ----------
+  // Colors come from the page (see applyTheme); these are just fallbacks.
+  const CSS = `
+    :host { all: initial; display: block; position: sticky; top: 0; z-index: 2147483000;
+      font: 13px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg: #ffffff; --fg: #1b1b19; --muted: rgba(27,27,25,.6); --line: rgba(0,0,0,.12); --shadow: rgba(0,0,0,.06); --btn: #f8f8f8;
+      --primary: #1b1b19; --primary-fg: #ffffff; --pop: #ffffff; --unsaved: #c27c00; --saved: #3a9a6a; }
+    @media print { :host { display: none !important; } }
+    * { box-sizing: border-box; }
+    .bar { background: var(--bg); color: var(--fg); border-bottom: 1px solid var(--line); box-shadow: 0 1px 4px var(--shadow); }
+    .inner { position: relative; display: flex; align-items: center; gap: 10px; max-width: 1280px; margin: 0 auto; padding: 10px 20px; font-size: 14px; }
+    .name { flex: 0 1 auto; min-width: 0; max-width: 420px; font-size: 16px; font-weight: 600; padding: 4px 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status.unsaved { color: var(--fg); }
+    .dot { display: none; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--saved); }
+    .dot.unsaved { background: var(--unsaved); }
+    .spacer { display: none; flex: 1 1 auto; }
+    button { flex: none; font: inherit; color: var(--fg); background: var(--btn); border: 1px solid transparent; border-radius: 7px;
+      padding: 5px 13px; cursor: pointer; white-space: nowrap; }
+    button:hover { filter: brightness(.96); }
+    button:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+    button.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    button.about { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-weight: 600; }
+    .pop { position: absolute; top: calc(100% + 6px); right: 12px; width: min(320px, calc(100vw - 24px)); padding: 14px 16px;
+      background: var(--pop); color: #1b1b19; border: 1px solid rgba(0,0,0,.08); border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0,0,0,.18), 0 2px 6px rgba(0,0,0,.08); font-size: 13px; line-height: 1.45; }
+    .pop[hidden] { display: none; }
+    .pop.dark { color: #f2f2ef; border-color: rgba(255,255,255,.1); }
+    .pop h2 { font-size: 14px; margin: 0 0 6px; }
+    .pop p { margin: 0 0 10px; }
+    .pop .env { opacity: .75; }
+    .pop .actions { display: flex; gap: 8px; margin: 2px 0 12px; }
+    .pop .actions button { color: inherit; background: transparent; border-color: currentColor; opacity: .85; }
+    .pop .foot { margin: 0; font-size: 11px; opacity: .55; }
+    @media (max-width: 640px) {
+      .inner { padding: 8px 10px; gap: 6px; font-size: 13px; }
+      .name { flex: 1 1 auto; max-width: none; font-size: 15px; }
+      .status { display: none; }
+      .dot { display: block; }
+      button { padding: 4px 9px; }
+      button.about { width: 26px; height: 26px; }
+    }
+  `;
+
+  function mountToolbar() {
+    const host = document.createElement('div');
+    host.setAttribute(UI_ATTR, '');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${CSS}</style>
+      <div class="bar" role="toolbar" aria-label="File">
+        <div class="inner">
+          <span class="name"></span>
+          <span class="dot" role="img"></span>
+          <span class="status" aria-live="polite"></span>
+          <button class="share" hidden>Share</button>
+          <button class="save primary"></button>
+          <button class="about" aria-haspopup="dialog" aria-expanded="false" title="What is this?">?</button>
+          <div class="pop" role="dialog" aria-label="About this file" hidden>
+            <h2>This is an "appfile" - a page you can save like a file</h2>
+            <p>You can make changes to this page and save it, just like any other file on your computer. You can close it and reopen it later, make multiple copies, or send it to someone else.</p>
+            <p>For more details, visit this <a href="">about page</a> or the <a href="">Github repo.</a></p>
+            <p class="env"></p>
+            <div class="actions"><button class="saveas" hidden>Save As…</button></div>
+          </div>
+        </div>
+      </div>`;
+    document.body.prepend(host);
+    const $ = sel => root.querySelector(sel);
+    ui = { host, name: $('.name'), status: $('.status'), dot: $('.dot'), save: $('.save'), share: $('.share'),
+      about: $('.about'), pop: $('.pop'), env: $('.env'), saveas: $('.saveas') };
+
+    ui.save.addEventListener('click', () => save());
+    ui.share.hidden = !canShareFiles();
+    ui.share.addEventListener('click', share);
+
+    // About popover
+    const setPop = open => {
+      ui.pop.hidden = !open;
+      ui.about.setAttribute('aria-expanded', String(open));
+    };
+    ui.about.addEventListener('click', () => setPop(ui.pop.hidden));
+    document.addEventListener('click', e => { if (!ui.pop.hidden && !e.composedPath().includes(host)) setPop(false); });
+    root.addEventListener('keydown', e => { if (e.key === 'Escape' && !ui.pop.hidden) { setPop(false); ui.about.focus(); } });
+    ui.saveas.hidden = !HAS_FS; // elsewhere the main button already saves a new copy
+    ui.saveas.addEventListener('click', () => { setPop(false); save({ saveAs: true }); });
+    ui.env.textContent = HAS_FS
+      ? 'In this browser, the first Save asks where to save the file. After that, changes will be saved automatically until you close the page. Click "Save As" (⇧⌘S) below to save a new copy.'
+      : 'This browser can\'t write to files directly, so the "Save to Downloads" button saves a new, updated copy of the file to your Downloads folder.';
+
+    applyTheme();
+    window.addEventListener('load', applyTheme); // stylesheets may finish loading after we mount
+    if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+    render();
+  }
+
+  // ---------- Theme: take the page's key color, shifted away from it a little so the bar stands out ----------
+  // Order: <meta name="theme-color"> (respecting its media query), then the html background, then body.
+  // Let the browser resolve the color (names, hex, hsl...) on a probe inside our shadow root, then read the computed
+  // value. (Reading pixels back from a canvas is blocked or noised by fingerprinting protection, e.g. in Safari.)
+  function parseColor(value) {
+    if (!value || !ui) return null;
+    const probe = document.createElement('i');
+    probe.style.color = value;
+    if (!probe.style.color) return null; // invalid color
+    ui.host.shadowRoot.appendChild(probe);
+    const computed = getComputedStyle(probe).color;
+    probe.remove();
+    let m, rgb, a = 1;
+    if ((m = computed.match(/^rgba?\(([^)]+)\)$/))) {
+      const n = m[1].split(/[\s,\/]+/).filter(Boolean).map(parseFloat);
+      rgb = n.slice(0, 3);
+      if (n.length > 3) a = n[3];
+    } else if ((m = computed.match(/^color\(srgb\s+([^)]+)\)$/))) {
+      const n = m[1].split(/[\s\/]+/).filter(Boolean).map(parseFloat);
+      rgb = n.slice(0, 3).map(c => c * 255);
+      if (n.length > 3) a = n[3];
+    } else return null; // a color space we don't convert
+    if (rgb.some(isNaN) || a === 0) return null;
+    return rgb.map(c => Math.round(c * a + 255 * (1 - a))); // flatten onto white
+  }
+
+  function keyColor() {
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+      const media = meta.getAttribute('media');
+      if (media && !matchMedia(media).matches) continue;
+      const c = parseColor(meta.getAttribute('content'));
+      if (c) return c;
+    }
+    for (const el of [document.documentElement, document.body]) {
+      const c = el && parseColor(getComputedStyle(el).backgroundColor);
+      if (c) return c;
+    }
+    const darkPage = /dark/.test(getComputedStyle(document.documentElement).colorScheme || '') && matchMedia('(prefers-color-scheme: dark)').matches;
+    return darkPage ? [18, 18, 18] : [255, 255, 255];
+  }
+
+  function luminance([r, g, b]) {
+    const lin = c => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  // After the light/dark shift, the bar is nudged toward a mid blue so it reads as AppFile's chrome rather than part of the page.
+  // Mid-tone, so it darkens light bars and lightens dark ones (adding to the shift). Set TINT_AMOUNT to 0 to turn it off.
+  const TINT = [70, 110, 210];
+  const TINT_AMOUNT = 0.05;
+
+  function applyTheme() {
+    if (!ui) return;
+    const mix = (a, b, t) => a.map((c, i) => Math.round(c + (b[i] - c) * t));
+    const css = c => `rgb(${c.join(', ')})`;
+    const key = keyColor();
+    // Shift away from the page: darken light pages, lighten dark ones (lightening a white page would change nothing).
+    const shifted = luminance(key) > 0.4 ? mix(key, [0, 0, 0], 0.05) : mix(key, [255, 255, 255], 0.12);
+    const bg = mix(shifted, TINT, TINT_AMOUNT);
+    const L = luminance(bg);
+    const dark = (1.05 / (L + 0.05)) > ((L + 0.05) / 0.05); // white text has more contrast than black
+    const fg = dark ? [244, 244, 241] : [27, 27, 25];
+    const vars = {
+      '--bg': css(bg),
+      '--fg': css(fg),
+      '--muted': dark ? 'rgba(244,244,241,.68)' : 'rgba(27,27,25,.6)',
+      '--line': dark ? 'rgba(255,255,255,.16)' : 'rgba(0,0,0,.12)',
+      '--shadow': dark ? 'rgba(0,0,0,.3)' : 'rgba(0,0,0,.06)',
+      '--btn': css(mix(bg, [255, 255, 255], dark ? 0.1 : 0.4)), // a lighter step of the bar itself, so it stays in the same family
+      '--primary': css(fg),
+      '--primary-fg': css(bg),
+      '--pop': dark ? css(mix(bg, [0, 0, 0], 0.35)) : '#ffffff',
+    };
+    for (const [k, v] of Object.entries(vars)) ui.host.style.setProperty(k, v);
+    ui.pop.classList.toggle('dark', dark);
+  }
+
+  function render() {
+    if (!ui) return;
+    const time = d => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    let text, unsaved = dirty;
+    if (notice) text = notice;
+    else if (fileHandle) {
+      text = dirty ? 'Saving…' : lastSaved ? `Saved ${time(lastSaved.at)}` : 'Saved';
+      unsaved = false;
+    } else if (dirty) text = draftsEnabled() ? 'Unsaved changes (kept in this browser for now)' : 'Unsaved changes';
+    else if (lastSaved && lastSaved.kind === 'download') text = `Downloaded a copy · ${time(lastSaved.at)}`;
+    else text = manifest && manifest.savedAt ? `Last saved ${new Date(manifest.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'No changes yet';
+    ui.status.textContent = text;
+    ui.status.classList.toggle('unsaved', unsaved);
+    ui.dot.classList.toggle('unsaved', unsaved);
+    ui.dot.setAttribute('aria-label', text);
+    ui.dot.title = text;
+    ui.name.textContent = fileName();
+    ui.name.title = fileName();
+    ui.save.textContent = HAS_FS ? 'Save' : 'Save to Downloads';
+    ui.save.title = !HAS_FS ? 'Download an updated copy of this file (⌘S)'
+      : fileHandle ? `Saving to ${fileHandle.name}` : 'Save this file (⌘S)';
+  }
+
+  // ---------- Startup ----------
+  function init() {
+    mountToolbar();
+    document.addEventListener('input', onEdit, true);
+    document.addEventListener('change', onEdit, true);
+    document.addEventListener('keydown', e => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); save({ saveAs: e.shiftKey }); }
+    });
+    window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+    if (manifestInFile) restoreDraft();
+  }
+
+  if (/<\/script/i.test(SOURCE)) console.error('[appfile] script source contains a closing script tag and cannot be inlined safely');
+
+  window.AppFile = Object.freeze({
+    version: VERSION,
+    /** Read a saved value (anything JSON can hold). */
+    get(key, fallback) { return Object.prototype.hasOwnProperty.call(data, key) ? JSON.parse(JSON.stringify(data[key])) : fallback; },
+    /** Save a value with the file. */
+    set(key, value) {
+      data[key] = value === undefined ? null : JSON.parse(JSON.stringify(value));
+      if (inBeforesave) setInBeforesave = true; // it's in the copy being serialized; marking dirty would autosave again, forever
+      else markDirty();
+    },
+    /** 'restore': values/data were replaced from a browser draft, so re-read and re-render.
+     *  'beforesave': last chance to AppFile.set() anything kept in variables. */
+    on(event, fn) { if (listeners[event]) listeners[event].push(fn); },
+    /** Tell AppFile something changed that it can't see (e.g. a canvas drawing). */
+    changed: markDirty,
+    save: () => save(),
+    saveAs: () => save({ saveAs: true }),
+    serialize: serializeUnsaved,
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4efe8; --card: #fffdfa; --line: #e7dfd3; --grid: #eee8de; --text: #241c15; --muted: #7a6d60; --soft: #f3ece2;
+    --accent: #7a4628; --accent-ink: #fff;
+    --t-2: #256abf; --t-1: #6da7ec; --t0: #8f8a80; --t1: #ef8f86; --t2: #c73a3a;
+    --zone: rgba(122, 70, 40, .07);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #17130f; --card: #211b16; --line: #3a3129; --grid: #2c251f; --text: #efe7dd; --muted: #a89a8b; --soft: #2a231d;
+      --accent: #d9a274; --accent-ink: #1b140e;
+      --t-2: #3987e5; --t-1: #86b6ef; --t0: #9a958b; --t1: #f0978f; --t2: #e05555;
+      --zone: rgba(217, 162, 116, .08);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 16px 64px; }
+  h1 { font-size: 26px; margin: 0; letter-spacing: -.01em; }
+  .sub { color: var(--muted); margin: 4px 0 22px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .grid2 { display: grid; gap: 16px; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: start; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
+  .stack { display: grid; gap: 16px; }
+  label, .lab { display: block; font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+  input, select, textarea, button { font: inherit; color: inherit; }
+  input, select, textarea { width: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  textarea { resize: vertical; min-height: 56px; }
+  .fields { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); }
+  .fields.two { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  #fTaste { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  #fTaste button { padding: 6px 4px; font-size: 12.5px; }
+  @media (max-width: 420px) { #fTaste { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .fields .wide { grid-column: 1 / -1; }
+  .unit { position: relative; } .unit input { padding-right: 26px; }
+  .unit span { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 13px; pointer-events: none; }
+  .btn { border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+  .btn:hover { background: var(--soft); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.small { padding: 3px 9px; font-size: 13px; }
+  .btn.danger { color: var(--t2); }
+  .seg { display: flex; gap: 4px; flex-wrap: wrap; }
+  .seg button { flex: 1 1 auto; border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 6px 8px; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+  .seg button[aria-pressed="true"] { border-color: var(--accent); background: var(--soft); font-weight: 600; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
+  .stars button { flex: 0 0 auto; font-size: 18px; line-height: 1; padding: 4px 6px; color: var(--muted); }
+  .stars button.on { color: var(--accent); }
+  .readout { display: flex; gap: 18px; flex-wrap: wrap; margin: 14px 0; padding: 10px 12px; background: var(--soft); border-radius: 8px; font-variant-numeric: tabular-nums; }
+  .readout b { font-size: 17px; }
+  .readout span { color: var(--muted); font-size: 12px; display: block; }
+  .row-actions { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
+  .hint { margin-top: 12px; padding: 10px 12px; border-left: 3px solid var(--accent); background: var(--soft); border-radius: 0 8px 8px 0; font-size: 14px; }
+  .hint:empty { display: none; }
+  .err { color: var(--t2); font-size: 13px; }
+  .tiles { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 520px) { .tiles { gap: 8px; } .tiles .card { padding: 12px; } .tile .val { font-size: 19px; } .tile .note { font-size: 12px; } }
+  .tile .lab { margin-bottom: 2px; }
+  .tile .val { font-size: 22px; font-weight: 600; }
+  .tile .note { color: var(--muted); font-size: 13px; }
+  .best { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .best .recipe { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .chart-head h2 { margin: 0; }
+  .chart-head select { width: auto; max-width: 100%; padding: 4px 8px; font-size: 13px; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 0 0 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .legend span[hidden] { display: none; }
+  .legend .zone { width: 14px; height: 10px; background: var(--zone); border: 1px solid var(--line); border-radius: 2px; }
+  .chart-wrap { position: relative; }
+  #chart svg { display: block; width: 100%; overflow: visible; }
+  #chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #chart .hit { fill: transparent; cursor: pointer; outline: none; }
+  #chart .ghost { fill: none; stroke: var(--muted); stroke-width: 1.5; opacity: .45; pointer-events: none; }
+  .legend .ghost { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--muted); opacity: .6; }
+  #chart .mark { stroke: var(--card); stroke-width: 2; pointer-events: none; transition: r .12s; }
+  #chart g.pt:hover .mark, #chart g.pt:focus-within .mark { r: 7; }
+  .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+  .tip { position: absolute; pointer-events: none; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.12); min-width: 160px; z-index: 2; transform: translate(-50%, calc(-100% - 12px)); }
+  .tip b { display: block; }
+  .tip .m { color: var(--muted); }
+  .table-wrap { overflow-x: auto; margin: 0 -18px; padding: 0 18px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; padding: 0 8px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 9px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.when { white-space: nowrap; color: var(--muted); }
+  td.notes { min-width: 160px; color: var(--muted); }
+  td.acts { white-space: nowrap; text-align: right; }
+  .taste { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .rating { color: var(--accent); letter-spacing: 1px; white-space: nowrap; }
+  .bean-tag { font-size: 12px; color: var(--muted); }
+  footer { margin-top: 18px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Espresso Log</h1>
+  <p class="sub">Log each shot as you dial in a new bag. The file keeps the history, so the next bag starts from what worked.</p>
+
+  <div class="grid2">
+    <div class="stack">
+      <section class="card">
+        <h2>Beans in the hopper</h2>
+        <div class="fields two">
+          <div class="wide"><label for="beans">Coffee</label><input id="beans" value="Colombia Huila, washed"></div>
+          <div><label for="roaster">Roaster</label><input id="roaster" value="Field Day Roasters"></div>
+          <div><label for="roastDate">Roasted on</label><input id="roastDate" type="date" value="2026-11-01"></div>
+        </div>
+      </section>
+
+      <section class="card" id="shotForm" data-nosave>
+        <h2>Pull a shot</h2>
+        <div class="fields">
+          <div><label for="fDose">Dose in</label><div class="unit"><input id="fDose" type="number" inputmode="decimal" step="0.1" min="0"><span>g</span></div></div>
+          <div><label for="fYield">Yield out</label><div class="unit"><input id="fYield" type="number" inputmode="decimal" step="0.1" min="0"><span>g</span></div></div>
+          <div><label for="fTime">Time</label><div class="unit"><input id="fTime" type="number" inputmode="numeric" step="1" min="0"><span>s</span></div></div>
+          <div><label for="fGrind">Grind</label><input id="fGrind" inputmode="decimal" placeholder="e.g. 12"></div>
+        </div>
+        <div class="readout">
+          <div><span>Ratio</span><b id="rRatio">–</b></div>
+          <div><span>Flow</span><b id="rFlow">–</b></div>
+          <div><span>Days off roast</span><b id="rRest">–</b></div>
+        </div>
+        <div class="lab">How did it taste?</div>
+        <div class="seg" id="fTaste" role="group" aria-label="Taste"></div>
+        <div class="lab" style="margin-top:12px">Rating</div>
+        <div class="seg stars" id="fRating" role="group" aria-label="Rating"></div>
+        <div style="margin-top:12px"><label for="fNotes">Notes</label><textarea id="fNotes" placeholder="Tasting notes, puck prep, anything you changed"></textarea></div>
+        <div class="row-actions"><button class="btn primary" id="logShot">Log shot</button><span class="err" id="formErr"></span></div>
+        <div class="hint" id="hint" aria-live="polite"></div>
+      </section>
+    </div>
+
+    <div class="stack">
+      <section class="tiles" id="tiles"></section>
+      <section class="card" id="bestCard"></section>
+      <section class="card">
+        <div class="chart-head">
+          <h2>Time vs. ratio</h2>
+          <select id="bagFilter" data-nosave aria-label="Which beans to show"></select>
+        </div>
+        <div class="legend" id="legend"></div>
+        <div class="chart-wrap"><div id="chart" role="img" aria-label="Scatter plot of shot time against brew ratio, colored by taste"></div><div class="tip" id="tip" hidden></div></div>
+      </section>
+    </div>
+  </div>
+
+  <section class="card" style="margin-top:16px">
+    <h2>History</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>When</th><th>Recipe</th><th>Ratio</th><th>Time</th><th>Grind</th><th>Taste</th><th>Rating</th><th>Notes</th><th></th></tr></thead>
+      <tbody id="history"></tbody>
+    </table></div>
+  </section>
+
+  <footer>
+    <span id="count"></span>
+    <button class="btn small danger" id="clearAll">Clear all shots</button>
+  </footer>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const TASTES = [
+    { v: -2, label: 'Very sour' }, { v: -1, label: 'Sour' }, { v: 0, label: 'Balanced' },
+    { v: 1, label: 'Bitter' }, { v: 2, label: 'Very bitter' },
+  ];
+  const tasteLabel = v => (TASTES.find(t => t.v === v) || TASTES[2]).label;
+  const tasteColor = v => `var(--t${v})`;
+
+  const S = (at, beans, roastDate, dose, yld, time, grind, taste, rating, notes = '') =>
+    ({ id: at, at, beans, roastDate, dose, yield: yld, time, grind, taste, rating, notes });
+  const ETH = 'Ethiopia Guji, natural', COL = 'Colombia Huila, washed';
+  const SAMPLE = [
+    S('2026-10-27T07:41', ETH, '2026-10-20', 18, 38, 21, '14', -2, 1, 'Gushed. Thin and sharp.'),
+    S('2026-10-27T07:52', ETH, '2026-10-20', 18, 37, 24, '12', -1, 2, 'Still sour, some fruit.'),
+    S('2026-10-28T07:35', ETH, '2026-10-20', 18, 36.5, 28, '10', 0, 4, 'Blueberry! Syrupy.'),
+    S('2026-10-29T07:38', ETH, '2026-10-20', 18, 36, 31, '9', 1, 3, 'A bit roasty at the end.'),
+    S('2026-10-30T07:30', ETH, '2026-10-20', 18, 40, 29, '10', 0, 5, 'Longer ratio opened it up. Best yet.'),
+    S('2026-11-01T08:02', ETH, '2026-10-20', 18, 40, 30, '10', 0, 4),
+    S('2026-11-03T07:44', ETH, '2026-10-20', 18, 41, 26, '10', -1, 3, 'Getting stale? Running faster.'),
+    S('2026-11-05T07:40', COL, '2026-11-01', 18, 36, 34, '10', 2, 1, 'Ashy. Way too fine for this one.'),
+    S('2026-11-06T07:33', COL, '2026-11-01', 18, 36, 30, '12', 1, 3, 'Better. Dark chocolate, slightly dry.'),
+    S('2026-11-08T08:10', COL, '2026-11-01', 18, 38, 28, '13', 0, 4, 'Caramel, round body.'),
+    S('2026-11-10T07:36', COL, '2026-11-01', 18.5, 38, 29, '13', 0, 4),
+  ];
+
+  let log = AppFile.get('log', { shots: SAMPLE });
+  const form = { taste: null, rating: 0 };
+
+  // ---------- helpers ----------
+  const num = el => parseFloat(el.value);
+  const fmt1 = n => (Math.round(n * 10) / 10).toString();
+  const ratio = s => s.yield / s.dose;
+  const daysBetween = (a, b) => Math.round((new Date(a.slice(0, 10)) - new Date(b)) / 864e5);
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const whenFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+  const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+  const localISO = d => new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const stars = n => '★'.repeat(n) + '☆'.repeat(5 - n);
+  const recipe = s => `${fmt1(s.dose)} g → ${fmt1(s.yield)} g · ${s.time} s`;
+  const currentBeans = () => $('beans').value.trim() || 'Unnamed beans';
+  const save = () => AppFile.set('log', log);
+
+  // ---------- the shot form (not saved; prefilled from the last shot) ----------
+  $('fTaste').innerHTML = TASTES.map(t =>
+    `<button type="button" data-v="${t.v}" aria-pressed="false"><i class="dot" style="background:${tasteColor(t.v)}"></i>${t.label}</button>`).join('');
+  $('fRating').innerHTML = [1, 2, 3, 4, 5].map(n => `<button type="button" class="" data-v="${n}" aria-label="${n} star${n > 1 ? 's' : ''}">★</button>`).join('');
+
+  function paintForm() {
+    $('fTaste').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.v === form.taste)));
+    $('fRating').querySelectorAll('button').forEach(b => {
+      b.classList.toggle('on', +b.dataset.v <= form.rating);
+      b.setAttribute('aria-pressed', String(+b.dataset.v === form.rating));
+    });
+    const d = num($('fDose')), y = num($('fYield')), t = num($('fTime'));
+    $('rRatio').textContent = d > 0 && y > 0 ? `1 : ${(y / d).toFixed(1)}` : '–';
+    $('rFlow').textContent = y > 0 && t > 0 ? `${(y / t).toFixed(1)} g/s` : '–';
+    const rd = $('roastDate').value;
+    $('rRest').textContent = rd ? Math.max(0, daysBetween(localISO(new Date()), rd)) : '–';
+  }
+  $('fTaste').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { form.taste = +b.dataset.v; paintForm(); } });
+  $('fRating').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { form.rating = +b.dataset.v === form.rating ? 0 : +b.dataset.v; paintForm(); } });
+  $('shotForm').addEventListener('input', paintForm);
+  $('roastDate').addEventListener('input', paintForm);
+
+  function fillForm(s, { keepYield = true } = {}) {
+    $('fDose').value = s ? s.dose : 18;
+    $('fYield').value = s && keepYield ? s.yield : (s ? s.dose * 2 : 36);
+    $('fGrind').value = s ? s.grind : '';
+    $('fTime').value = '';
+    $('fNotes').value = '';
+    form.taste = null; form.rating = 0;
+    $('formErr').textContent = '';
+    paintForm();
+  }
+
+  function lastShotFor(beans) {
+    const mine = log.shots.filter(s => s.beans === beans);
+    return mine[mine.length - 1];
+  }
+
+  function hintFor(s) {
+    const fast = s.time < 25, slow = s.time > 32;
+    if (s.taste < 0) return fast ? 'Sour and fast: grind finer to slow it down.' : 'Sour, but the time looks fine: try pulling a longer ratio (more yield).';
+    if (s.taste > 0) return slow ? 'Bitter and slow: grind coarser to speed it up.' : 'Bitter, but the time looks fine: try a shorter ratio (less yield).';
+    return s.rating >= 4 ? 'Dialed in. That recipe is now in your history.' : 'Balanced but a bit flat? Try a slightly bigger dose or a longer ratio.';
+  }
+
+  $('logShot').addEventListener('click', () => {
+    const dose = num($('fDose')), yld = num($('fYield')), time = num($('fTime'));
+    if (!(dose > 0 && yld > 0 && time > 0)) { $('formErr').textContent = 'Add the dose, yield and time first.'; return; }
+    if (form.taste === null) { $('formErr').textContent = 'Pick how it tasted.'; return; }
+    const at = localISO(new Date());
+    const shot = { id: at + ':' + Math.random().toString(36).slice(2, 6), at, beans: currentBeans(), roastDate: $('roastDate').value,
+      dose, yield: yld, time: Math.round(time), grind: $('fGrind').value.trim(), taste: form.taste, rating: form.rating, notes: $('fNotes').value.trim() };
+    log.shots.push(shot);
+    save();
+    fillForm(shot);
+    $('hint').textContent = `Last shot: ${hintFor(shot)}`;
+    $('bagFilter').value = shot.beans;
+    render();
+  });
+
+  // ---------- the panels on the right and the history ----------
+  function visibleShots() {
+    const f = $('bagFilter').value;
+    return f === '*' ? log.shots : log.shots.filter(s => s.beans === f);
+  }
+
+  function renderFilter() {
+    const keep = $('bagFilter').value || currentBeans();
+    const bags = [...new Set([currentBeans(), ...log.shots.map(s => s.beans).reverse()])];
+    $('bagFilter').innerHTML = bags.map(b => `<option value="${esc(b)}">${esc(b)}</option>`).join('') + '<option value="*">All beans</option>';
+    $('bagFilter').value = [...bags, '*'].includes(keep) ? keep : currentBeans();
+  }
+
+  function bestOf(shots) {
+    return shots.slice().sort((a, b) => (b.rating - a.rating) || (Math.abs(a.taste) - Math.abs(b.taste)) || b.at.localeCompare(a.at))[0];
+  }
+
+  function renderTiles(shots) {
+    const rated = shots.filter(s => s.rating > 0);
+    const avg = rated.length ? rated.reduce((n, s) => n + s.rating, 0) / rated.length : 0;
+    const bal = shots.filter(s => s.taste === 0).length;
+    const recent = shots.slice(-3), recentAvg = recent.filter(s => s.rating).reduce((n, s, _, a) => n + s.rating / a.length, 0);
+    $('tiles').innerHTML = `
+      <div class="card tile"><div class="lab">Shots</div><div class="val">${shots.length}</div><div class="note">${bal} balanced</div></div>
+      <div class="card tile"><div class="lab">Average rating</div><div class="val">${avg ? avg.toFixed(1) : '–'}</div><div class="note">${recent.length ? `last ${recent.length}: ${recentAvg ? recentAvg.toFixed(1) : '–'}` : 'no shots yet'}</div></div>
+      <div class="card tile"><div class="lab">Days off roast</div><div class="val">${shots.length && shots[shots.length - 1].roastDate ? daysBetween(shots[shots.length - 1].at, shots[shots.length - 1].roastDate) : '–'}</div><div class="note">at the latest shot</div></div>`;
+  }
+
+  function renderBest(shots) {
+    const b = bestOf(shots.filter(s => s.rating > 0));
+    $('bestCard').innerHTML = b
+      ? `<div class="lab">Best shot${$('bagFilter').value === '*' ? '' : ' of these beans'}</div>
+         <div class="best"><div><div class="recipe">${recipe(b)} · grind ${esc(b.grind || '–')}</div>
+         <div class="note" style="color:var(--muted);font-size:13px"><span class="rating">${stars(b.rating)}</span> · ${tasteLabel(b.taste)} · ${whenFmt.format(new Date(b.at))}${$('bagFilter').value === '*' ? ' · ' + esc(b.beans) : ''}</div></div>
+         <button class="btn" data-reuse="${esc(b.id)}">Pull this again</button></div>`
+      : `<div class="lab">Best shot</div><div style="color:var(--muted)">Rate a shot to see your best recipe here.</div>`;
+  }
+
+  function renderHistory(shots) {
+    const all = $('bagFilter').value === '*';
+    $('history').innerHTML = shots.length ? shots.slice().reverse().map(s => `
+      <tr>
+        <td class="when">${whenFmt.format(new Date(s.at))}<br>${timeFmt.format(new Date(s.at))}</td>
+        <td class="num">${fmt1(s.dose)} → ${fmt1(s.yield)} g${all ? `<div class="bean-tag">${esc(s.beans)}</div>` : ''}</td>
+        <td class="num">1:${ratio(s).toFixed(1)}</td>
+        <td class="num">${s.time} s</td>
+        <td class="num">${esc(s.grind || '–')}</td>
+        <td><span class="taste"><i class="dot" style="background:${tasteColor(s.taste)}"></i>${tasteLabel(s.taste)}</span></td>
+        <td class="rating" aria-label="${s.rating} of 5">${s.rating ? stars(s.rating) : '<span style="color:var(--muted)">–</span>'}</td>
+        <td class="notes">${esc(s.notes)}</td>
+        <td class="acts"><button class="btn small" data-reuse="${esc(s.id)}" title="Copy this recipe into the form">Reuse</button>
+          <button class="btn small danger" data-del="${esc(s.id)}">Delete</button></td>
+      </tr>`).join('') : `<tr><td colspan="9" class="empty">No shots yet.</td></tr>`;
+    $('count').textContent = `${log.shots.length} shot${log.shots.length === 1 ? '' : 's'} saved in this file`;
+  }
+
+  // ---------- chart ----------
+  $('legend').innerHTML = TASTES.map(t => `<span><i class="dot" style="background:${tasteColor(t.v)}"></i>${t.label}</span>`).join('')
+    + '<span><i class="zone"></i>Classic range (25–32 s, 1:1.8–1:2.5)</span><span id="legendGhost" hidden><i class="ghost"></i>Other beans</span>';
+
+  function niceRange(vals, lo, hi, step) {
+    return [Math.floor(Math.min(lo, ...vals) / step) * step, Math.ceil(Math.max(hi, ...vals) / step) * step];
+  }
+
+  function renderChart(shots) {
+    const el = $('chart');
+    const others = $('bagFilter').value === '*' ? [] : log.shots.filter(s => !shots.includes(s));
+    $('legendGhost').hidden = !others.length;
+    if (!shots.length) { el.innerHTML = '<div class="empty">Log a shot to see it here.</div>'; return; }
+    const W = Math.max(280, el.clientWidth || 560), H = Math.round(Math.min(340, Math.max(230, W * 0.58)));
+    const m = { l: 42, r: 12, t: 10, b: 36 };
+    const [x0, x1] = niceRange([...shots, ...others].map(s => s.time), 20, 36, 5);
+    const [y0, y1] = niceRange([...shots, ...others].map(ratio), 1.5, 2.5, 0.5);
+    const X = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+    const Y = v => H - m.b - (v - y0) / (y1 - y0) * (H - m.t - m.b);
+    const parts = [];
+    parts.push(`<rect x="${X(25)}" y="${Y(2.5)}" width="${X(32) - X(25)}" height="${Y(1.8) - Y(2.5)}" fill="var(--zone)" rx="4"/>`);
+    for (let v = x0; v <= x1 + 1e-9; v += 5) parts.push(`<line x1="${X(v)}" x2="${X(v)}" y1="${m.t}" y2="${H - m.b}" stroke="var(--grid)"/><text x="${X(v)}" y="${H - m.b + 16}" text-anchor="middle">${v}</text>`);
+    for (let v = y0; v <= y1 + 1e-9; v += 0.5) parts.push(`<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${m.l - 8}" y="${Y(v) + 4}" text-anchor="end">1:${v.toFixed(1)}</text>`);
+    parts.push(`<line x1="${m.l}" x2="${W - m.r}" y1="${H - m.b}" y2="${H - m.b}" stroke="var(--line)"/>`);
+    parts.push(`<text x="${(m.l + W - m.r) / 2}" y="${H - 4}" text-anchor="middle">Shot time (seconds)</text>`);
+    others.forEach(s => parts.push(`<circle class="ghost" cx="${X(s.time)}" cy="${Y(ratio(s))}" r="4"/>`));
+    const last = shots[shots.length - 1];
+    shots.forEach((s, i) => {
+      const cx = X(s.time), cy = Y(ratio(s));
+      parts.push(`<g class="pt"><circle class="mark" cx="${cx}" cy="${cy}" r="${s === last ? 6 : 5}" fill="${tasteColor(s.taste)}"/>
+        <circle class="hit" cx="${cx}" cy="${cy}" r="12" tabindex="0" data-i="${i}" aria-label="${esc(`${recipe(s)}, ${tasteLabel(s.taste)}, ${s.rating} stars`)}"/></g>`);
+    });
+    // the most recent shot gets a label, so you can see where you are
+    const lx = X(last.time), ly = Y(ratio(last));
+    parts.push(`<text x="${lx + (lx > W - 70 ? -10 : 10)}" y="${ly - 9}" text-anchor="${lx > W - 70 ? 'end' : 'start'}" style="fill:var(--text)">latest</text>`);
+    el.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${parts.join('')}</svg>`;
+    el._shots = shots;
+  }
+
+  const tip = $('tip');
+  function showTip(hit) {
+    const s = $('chart')._shots[+hit.dataset.i];
+    tip.innerHTML = `<b>${recipe(s)}</b><span class="m">1:${ratio(s).toFixed(1)} · grind ${esc(s.grind || '–')}</span><br>
+      <span class="taste"><i class="dot" style="background:${tasteColor(s.taste)}"></i>${tasteLabel(s.taste)}</span> <span class="rating">${s.rating ? stars(s.rating) : ''}</span><br>
+      <span class="m">${whenFmt.format(new Date(s.at))} · ${esc(s.beans)}</span>${s.notes ? `<br>${esc(s.notes)}` : ''}`;
+    tip.style.left = hit.getAttribute('cx') + 'px';
+    tip.style.top = hit.getAttribute('cy') + 'px';
+    tip.hidden = false;
+  }
+  const hideTip = () => { tip.hidden = true; };
+  $('chart').addEventListener('pointerover', e => { if (e.target.classList.contains('hit')) showTip(e.target); });
+  $('chart').addEventListener('pointerout', e => { if (e.target.classList.contains('hit')) hideTip(); });
+  $('chart').addEventListener('focusin', e => { if (e.target.classList.contains('hit')) showTip(e.target); });
+  $('chart').addEventListener('focusout', hideTip);
+  $('chart').addEventListener('click', e => { if (e.target.classList.contains('hit')) reuse($('chart')._shots[+e.target.dataset.i].id); });
+
+  // ---------- actions ----------
+  function reuse(id) {
+    const s = log.shots.find(x => x.id === id);
+    if (!s) return;
+    fillForm(s);
+    $('hint').textContent = `Loaded the ${whenFmt.format(new Date(s.at))} recipe. ${hintFor(s)}`;
+    $('shotForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    $('fTime').focus({ preventScroll: true });
+  }
+
+  // Deleting takes two clicks, so a stray tap doesn't lose a shot.
+  function armDelete(btn, label, action) {
+    if (btn.dataset.armed) { action(); return; }
+    btn.dataset.armed = '1'; btn.textContent = label;
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = btn.dataset.del ? 'Delete' : 'Clear all shots'; } }, 3000);
+  }
+
+  document.addEventListener('click', e => {
+    const r = e.target.closest('[data-reuse]'); if (r) return reuse(r.dataset.reuse);
+    const d = e.target.closest('[data-del]');
+    if (d) return armDelete(d, 'Sure?', () => { log.shots = log.shots.filter(s => s.id !== d.dataset.del); save(); render(); });
+  });
+  $('clearAll').addEventListener('click', e => armDelete(e.currentTarget, 'Click again to delete every shot', () => {
+    log.shots = []; save(); render(); $('hint').textContent = '';
+    e.currentTarget.textContent = 'Clear all shots'; delete e.currentTarget.dataset.armed;
+  }));
+
+  $('bagFilter').addEventListener('change', () => render({ keepFilter: true }));
+  $('beans').addEventListener('change', () => { $('bagFilter').value = currentBeans(); render(); fillForm(lastShotFor(currentBeans()) || lastShotFor(log.shots.at(-1)?.beans), { keepYield: true }); });
+
+  function render() {
+    renderFilter();
+    const shots = visibleShots();
+    renderTiles(shots);
+    renderBest(shots);
+    renderChart(shots);
+    renderHistory(shots);
+  }
+
+  let rw = 0;
+  new ResizeObserver(() => { const w = $('chart').clientWidth; if (w && w !== rw) { rw = w; renderChart(visibleShots()); } }).observe($('chart'));
+
+  function start() {
+    log = AppFile.get('log', { shots: SAMPLE });
+    $('bagFilter').value = '';
+    render();
+    const last = lastShotFor(currentBeans()) || log.shots[log.shots.length - 1];
+    fillForm(last);
+    $('hint').textContent = last ? `Last shot: ${hintFor(last)}` : '';
+    hideTip();
+    $('clearAll').textContent = 'Clear all shots';
+  }
+  AppFile.on('restore', start);
+  start();
+})();
+</script>
+</body>
+</html>

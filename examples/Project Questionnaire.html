@@ -1,0 +1,939 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project Questionnaire</title>
+<meta name="theme-color" content="#eef0ea" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151714" media="(prefers-color-scheme: dark)">
+<script id="appfile-script">
+/*! AppFile v0.1.0: turns a single HTML file into a document that saves itself.
+ *
+ * Add one tag to a tool:   <script src="appfile.js">   (in <head>, before the tool's own scripts)
+ * (This file never contains a closing script tag, so it can also be pasted inline into a page as-is.)
+ *
+ * - Inputs, selects and textareas are saved automatically. Opt out with data-nosave;
+ *   opt other elements (e.g. contenteditable) in with data-save. Passwords are never saved.
+ * - Tool data that isn't a form field: AppFile.get(key, fallback) / AppFile.set(key, value).
+ * - Save writes a new copy of the page: current input values are written into the HTML,
+ *   tool data goes in a JSON block, and this script is inlined so the file stands alone.
+ * - Chrome/Edge: pick the file once per session, then changes save automatically.
+ *   Other browsers: Save downloads a copy; unsaved changes are kept (encrypted) in the browser.
+ *
+ * Rule for tool code: render by *replacing* content (container.innerHTML = ...), not appending,
+ * because the saved page already contains whatever was on screen.
+ */
+(function appfile() {
+  /* Notes for AI assistants (and anyone) writing or editing a tool that uses AppFile.
+   * This comment is inside the function so it travels with every saved file. Full guide: docs/LLM-GUIDE.md.
+   *
+   * - On Save, the page is written as it looks now; when the file reopens, the tool's scripts run again on top
+   *   of that. So: render by replacing (el.innerHTML = ..., replaceChildren), never by appending; compute
+   *   derived output on startup; clear toasts/dialogs/spinners on startup.
+   * - Fixed form fields: plain inputs with an id. Lists/records: AppFile.get(key, fallback) / AppFile.set(key, value),
+   *   JSON only, one key per document. Generated inputs, filters and search boxes: data-nosave.
+   * - Call AppFile.set only for real edits, not while loading or rendering (it marks the file unsaved).
+   *   Register AppFile.on('restore', ...) at startup to re-read data and re-render after a browser draft is restored.
+   *   After setting el.value in code, dispatch an 'input' event or call AppFile.changed().
+   * - The toolbar is a sticky bar prepended to body: keep flex/grid layouts and 100vh off body itself.
+   * - Not captured: canvas pixels, iframes, shadow DOM, file inputs, state held only in JS variables.
+   * - In a saved file, #appfile-data and the input values are the person's data: keep them, and migrate shapes in
+   *   code. Don't edit #appfile-manifest. To upgrade, replace this script's contents and keep id="appfile-script".
+   * - Changing this script: keep all code inside this function (saved files inline appfile.toString()), never
+   *   write a closing script tag anywhere in it, make no network requests, keep reading format 1 files,
+   *   and change VERSION.
+   * - When designing a page to be an appfile and run this script, consider that the toolbar will be rendered 
+   *   at the top of the page. Try to avoid layouts that would lead to multiple "nested" toolbars and confuse users. 
+   *   Also consider the max-width of the toolbar content and keep page content narrower to preserve visual hierarchy.
+   */
+  'use strict';
+  if (window.AppFile) return;
+
+  const VERSION = '0.1.0';
+  const SOURCE = '(' + appfile.toString() + ')();';
+  const TRACKED = 'input, select, textarea, [data-save]';
+  const UI_ATTR = 'data-appfile-ui';
+  const NEVER_SAVED = new Set(['password', 'file', 'submit', 'button', 'reset', 'image']);
+  const HAS_FS = typeof window.showSaveFilePicker === 'function';
+
+  const ownScript = document.currentScript;
+  if (ownScript) ownScript.id = 'appfile-script';
+
+  // ---------- State ----------
+  let manifest = readJSON('appfile-manifest');      // null until the file has been saved once
+  let data = readJSON('appfile-data') || {};
+  const manifestInFile = !!manifest;
+  let dirty = false;
+  let fileHandle = null;
+  let lastSaved = null;     // { kind: 'file' | 'download', at: Date }
+  let notice = '';          // one-off status message
+  let autosaveTimer = null, draftTimer = null, saving = null, sharing = false;
+  let inBeforesave = false, setInBeforesave = false;  // AppFile.set from a beforesave handler goes into the file being written
+  const listeners = { restore: [], beforesave: [] };
+  let ui = null;
+
+  function readJSON(id) {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    try { return JSON.parse(el.textContent || 'null'); }
+    catch (e) { console.warn(`[appfile] couldn't parse #${id}`, e); return null; }
+  }
+
+  // JSON that is safe inside a <script> block: no way to close the tag early.
+  function safeJSON(value) {
+    return JSON.stringify(value, null, 2)
+      .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  }
+
+  function randomId() {
+    if (crypto.randomUUID) { try { return crypto.randomUUID(); } catch (e) {} }
+    return [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // ---------- Which elements are saved ----------
+  function isSaved(el) {
+    if (el.closest(`[${UI_ATTR}]`) || el.closest('[data-nosave]')) return false;
+    return !(el.tagName === 'INPUT' && NEVER_SAVED.has((el.type || '').toLowerCase()));
+  }
+
+  function trackedElements(root) {
+    return [...root.querySelectorAll(TRACKED)];
+  }
+
+  // Stable keys for restoring drafts: id, else name (+value for radios/checkboxes), de-duplicated.
+  function keyedElements() {
+    const seen = new Map(), out = [];
+    for (const el of trackedElements(document)) {
+      if (!isSaved(el)) continue;
+      let key = el.id ? `#${el.id}` : '';
+      if (!key && el.name) key = (el.type === 'radio' || el.type === 'checkbox') ? `@${el.name}=${el.value}` : `@${el.name}`;
+      if (!key) continue;
+      const n = seen.get(key) || 0;
+      seen.set(key, n + 1);
+      out.push([n ? `${key}~${n}` : key, el]);
+    }
+    return out;
+  }
+
+  function getValue(el) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return el.checked;
+    if (el.tagName === 'SELECT' && el.multiple) return [...el.selectedOptions].map(o => o.value);
+    if (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') return el.value;
+    return el.innerHTML; // [data-save] on contenteditable etc.
+  }
+
+  function setValue(el, v) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) el.checked = !!v;
+    else if (el.tagName === 'SELECT' && el.multiple) [...el.options].forEach(o => { o.selected = Array.isArray(v) && v.includes(o.value); });
+    else if (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') el.value = v;
+    else { el.innerHTML = v; sanitize(el); }
+  }
+
+  // Write an element's current value into its HTML (on the clone that becomes the saved file).
+  function bake(live, copy) {
+    if (live.tagName === 'INPUT') {
+      if (live.type === 'checkbox' || live.type === 'radio') copy.toggleAttribute('checked', live.checked);
+      else copy.setAttribute('value', live.value);
+    } else if (live.tagName === 'TEXTAREA') {
+      copy.textContent = live.value;
+    } else if (live.tagName === 'SELECT') {
+      const liveOpts = [...live.querySelectorAll('option')], copyOpts = [...copy.querySelectorAll('option')];
+      liveOpts.forEach((o, i) => copyOpts[i] && copyOpts[i].toggleAttribute('selected', o.selected));
+    }
+    // [data-save] elements: the clone already holds their current content.
+  }
+
+  // User-editable rich content must not be able to smuggle code into the saved file.
+  function sanitize(root) {
+    root.querySelectorAll('script, iframe, object, embed, link, meta, base').forEach(n => n.remove());
+    for (const n of [root, ...root.querySelectorAll('*')]) {
+      for (const a of [...n.attributes]) {
+        if (/^on/i.test(a.name) || (/^(href|src|xlink:href|action|formaction)$/i.test(a.name) && /^\s*javascript:/i.test(a.value))) {
+          n.removeAttribute(a.name);
+        }
+      }
+    }
+  }
+
+  // ---------- Serialize: the page as it is now, as a standalone file ----------
+  function serialize() {
+    setInBeforesave = false;
+    inBeforesave = true;
+    try { listeners.beforesave.forEach(fn => { try { fn(); } catch (e) { console.error(e); } }); }
+    finally { inBeforesave = false; }
+    const now = new Date().toISOString();
+    if (!manifest) manifest = { format: 1, id: randomId(), key: newKey(), created: now };
+    manifest.savedAt = now;
+    manifest.appfileVersion = VERSION;
+
+    const live = trackedElements(document);
+    const clone = document.documentElement.cloneNode(true);
+    const copies = trackedElements(clone);
+    if (live.length !== copies.length) throw new Error('Page changed during save; try again.');
+    live.forEach((el, i) => {
+      if (isSaved(el)) bake(el, copies[i]);
+      else if (el.type === 'password') copies[i].removeAttribute('value');
+    });
+    clone.querySelectorAll(`[${UI_ATTR}]`).forEach(n => n.remove());
+    clone.querySelectorAll('[data-save]').forEach(sanitize);
+
+    // Inline this script so the saved file needs nothing else.
+    let rt = clone.querySelector('#appfile-script');
+    if (!rt) { rt = document.createElement('script'); rt.id = 'appfile-script'; (clone.querySelector('head') || clone).prepend(rt); }
+    if (rt.hasAttribute('src') || !rt.textContent.trim()) {
+      const inline = document.createElement('script');
+      inline.id = 'appfile-script';
+      inline.textContent = SOURCE;
+      rt.replaceWith(inline);
+      rt = inline;
+    }
+    setBlock(clone, rt, 'appfile-manifest', manifest);
+    setBlock(clone, rt, 'appfile-data', data);
+
+    const doctype = document.doctype ? `<!DOCTYPE ${document.doctype.name}>\n` : '';
+    return doctype + clone.outerHTML;
+  }
+
+  // For serializes that don't write the file (Share, AppFile.serialize): data set in beforesave isn't saved yet.
+  function serializeUnsaved() {
+    const html = serialize();
+    if (setInBeforesave) markDirty();
+    return html;
+  }
+
+  function setBlock(clone, before, id, value) {
+    let el = clone.querySelector(`#${id}`);
+    if (!el) {
+      el = document.createElement('script');
+      el.type = 'application/json';
+      el.id = id;
+      before.parentNode.insertBefore(el, before);
+    }
+    el.textContent = safeJSON(value);
+  }
+
+  // ---------- Saving ----------
+  // Like a desktop app: the toolbar shows the file's name, and it changes only when you save under a new name.
+  function fileName() {
+    if (fileHandle) return fileHandle.name;
+    const opened = openedFileName();
+    if (opened) return opened;
+    const base = [...(document.title || '')].filter(ch => ch.charCodeAt(0) >= 32 && !'/\\:*?"<>|'.includes(ch)).join('')
+      .replace(/\s+/g, ' ').trim().replace(/^\.+/, '').slice(0, 120);
+    return `${base || 'Untitled'}.html`;
+  }
+
+  function displayName() { return fileName().replace(/\.html?$/i, ''); }
+
+  // The name of the file this page was opened from, if it's a local file.
+  function openedFileName() {
+    if (location.protocol !== 'file:') return '';
+    const last = decodeURIComponent(location.pathname.split('/').pop() || '');
+    return /\.html?$/i.test(last) ? last : '';
+  }
+
+  // Save: ask where the first time (Chrome/Edge), then keep writing to that file.
+  // Save As: always ask; the new file becomes the current one and gets its own identity.
+  async function save({ interactive = true, saveAs = false } = {}) {
+    if (saving) return saving;
+    saving = (async () => {
+      clearTimeout(autosaveTimer);
+      if (HAS_FS && (fileHandle || interactive)) {
+        try {
+          if (!fileHandle || saveAs) {
+            const handle = await window.showSaveFilePicker({
+              suggestedName: fileName(),
+              types: [{ description: 'HTML file', accept: { 'text/html': ['.html', '.htm'] } }],
+            });
+            if (saveAs) {
+              if (!fileHandle || !(await handle.isSameEntry(fileHandle))) forkIdentity();
+            } else {
+              const existing = await (await handle.getFile()).text();
+              const looksRight = !existing.trim() || (manifest && existing.includes(manifest.id)) || handle.name === openedFileName();
+              if (!looksRight && !confirm(`"${handle.name}" doesn't look like this file. Replace it anyway?`)) return false;
+            }
+            fileHandle = handle;
+          }
+          const html = serialize();
+          const w = await fileHandle.createWritable();
+          await w.write(html);
+          await w.close();
+          afterSave('file');
+          return true;
+        } catch (e) {
+          if (e.name === 'AbortError') return false;
+          console.error('[appfile]', e);
+          fileHandle = null;
+          notice = `Couldn't save to the file (${e.message})`;
+          render();
+          return false;
+        }
+      }
+      if (!interactive) return false;
+      download(serialize());
+      afterSave('download');
+      return true;
+    })();
+    try { return await saving; } finally { saving = null; }
+  }
+
+  // A saved-as copy is a new document: new ID and key, so its browser drafts never mix with the original's.
+  // The original's draft is dropped, since those changes now live in the new file.
+  function forkIdentity() {
+    if (!manifest) return;
+    clearDraft();
+    manifest = { ...manifest, id: randomId(), key: newKey(), created: new Date().toISOString() };
+  }
+
+  function afterSave(kind) {
+    dirty = false;
+    notice = '';
+    lastSaved = { kind, at: new Date() };
+    if (kind === 'file') clearDraft();
+    else writeDraft(manifest.savedAt); // the original file is still older; keep its changes recoverable
+    render();
+  }
+
+  function download(html) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    a.download = fileName();
+    a.setAttribute(UI_ATTR, '');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  async function share() {
+    if (sharing) return; // the share sheet is still open
+    sharing = true;
+    const file = new File([serializeUnsaved()], fileName(), { type: 'text/html' });
+    try { await navigator.share({ files: [file], title: displayName() }); }
+    catch (e) { if (e.name !== 'AbortError') { notice = `Couldn't share (${e.message})`; render(); } }
+    finally { sharing = false; }
+  }
+
+  function canShareFiles() {
+    try { return !!navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.html', { type: 'text/html' })] }); }
+    catch (e) { return false; }
+  }
+
+  // ---------- Drafts: unsaved changes kept in this browser, encrypted with a key stored in the file ----------
+  // Browsers let every local file share one storage area, so another HTML file could read plain drafts.
+  function newKey() { return b64encode(crypto.getRandomValues(new Uint8Array(32))); }
+  function draftsEnabled() { return manifestInFile && manifest && manifest.key && crypto.subtle && storageOK(); }
+  function storageOK() { try { return !!window.localStorage; } catch (e) { return false; } }
+  function draftKey() { return `appfile-draft:${manifest.id}`; }
+
+  function b64encode(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64decode(str) { return Uint8Array.from(atob(str), c => c.charCodeAt(0)); }
+  function aesKey() { return crypto.subtle.importKey('raw', b64decode(manifest.key), 'AES-GCM', false, ['encrypt', 'decrypt']); }
+
+  async function writeDraft(savedAt) {
+    if (!draftsEnabled()) return;
+    try {
+      const values = {};
+      for (const [key, el] of keyedElements()) values[key] = getValue(el);
+      const payload = { savedAt: savedAt || new Date().toISOString(), values, data };
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(), new TextEncoder().encode(JSON.stringify(payload)));
+      localStorage.setItem(draftKey(), JSON.stringify({ iv: b64encode(iv), ct: b64encode(new Uint8Array(ct)) }));
+    } catch (e) { console.warn('[appfile] draft not saved', e); }
+  }
+
+  async function readDraft() {
+    if (!draftsEnabled()) return null;
+    try {
+      const raw = localStorage.getItem(draftKey());
+      if (!raw) return null;
+      const { iv, ct } = JSON.parse(raw);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(iv) }, await aesKey(), b64decode(ct));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch (e) { console.warn('[appfile] draft unreadable', e); return null; }
+  }
+
+  function clearDraft() { try { if (manifest) localStorage.removeItem(draftKey()); } catch (e) {} }
+
+  async function restoreDraft() {
+    const draft = await readDraft();
+    if (!draft || !(draft.savedAt > (manifest.savedAt || ''))) return;
+    const byKey = new Map(keyedElements());
+    for (const [key, v] of Object.entries(draft.values || {})) {
+      const el = byKey.get(key);
+      if (!el) continue;
+      setValue(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    data = draft.data || {};
+    listeners.restore.forEach(fn => { try { fn(); } catch (e) { console.error(e); } });
+    dirty = true;
+    notice = 'Restored unsaved changes';
+    render();
+  }
+
+  // ---------- Change tracking ----------
+  function markDirty() {
+    dirty = true;
+    notice = '';
+    render();
+    if (fileHandle) { clearTimeout(autosaveTimer); autosaveTimer = setTimeout(() => save({ interactive: false }), 700); }
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => writeDraft(), 250);
+  }
+
+  function onEdit(e) {
+    const el = e.target;
+    if (el && el.closest && el.matches && (el.matches(TRACKED) || el.closest('[data-save]')) && isSaved(el.closest('[data-save]') || el)) markDirty();
+  }
+
+  // ---------- Toolbar ----------
+  // Colors come from the page (see applyTheme); these are just fallbacks.
+  const CSS = `
+    :host { all: initial; display: block; position: sticky; top: 0; z-index: 2147483000;
+      font: 13px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg: #ffffff; --fg: #1b1b19; --muted: rgba(27,27,25,.6); --line: rgba(0,0,0,.12); --shadow: rgba(0,0,0,.06); --btn: #f8f8f8;
+      --primary: #1b1b19; --primary-fg: #ffffff; --pop: #ffffff; --unsaved: #c27c00; --saved: #3a9a6a; }
+    @media print { :host { display: none !important; } }
+    * { box-sizing: border-box; }
+    .bar { background: var(--bg); color: var(--fg); border-bottom: 1px solid var(--line); box-shadow: 0 1px 4px var(--shadow); }
+    .inner { position: relative; display: flex; align-items: center; gap: 10px; max-width: 1280px; margin: 0 auto; padding: 10px 20px; font-size: 14px; }
+    .name { flex: 0 1 auto; min-width: 0; max-width: 420px; font-size: 16px; font-weight: 600; padding: 4px 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status.unsaved { color: var(--fg); }
+    .dot { display: none; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--saved); }
+    .dot.unsaved { background: var(--unsaved); }
+    .spacer { display: none; flex: 1 1 auto; }
+    button { flex: none; font: inherit; color: var(--fg); background: var(--btn); border: 1px solid transparent; border-radius: 7px;
+      padding: 5px 13px; cursor: pointer; white-space: nowrap; }
+    button:hover { filter: brightness(.96); }
+    button:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+    button.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    button.about { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-weight: 600; }
+    .pop { position: absolute; top: calc(100% + 6px); right: 12px; width: min(320px, calc(100vw - 24px)); padding: 14px 16px;
+      background: var(--pop); color: #1b1b19; border: 1px solid rgba(0,0,0,.08); border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0,0,0,.18), 0 2px 6px rgba(0,0,0,.08); font-size: 13px; line-height: 1.45; }
+    .pop[hidden] { display: none; }
+    .pop.dark { color: #f2f2ef; border-color: rgba(255,255,255,.1); }
+    .pop h2 { font-size: 14px; margin: 0 0 6px; }
+    .pop p { margin: 0 0 10px; }
+    .pop .env { opacity: .75; }
+    .pop .actions { display: flex; gap: 8px; margin: 2px 0 12px; }
+    .pop .actions button { color: inherit; background: transparent; border-color: currentColor; opacity: .85; }
+    .pop .foot { margin: 0; font-size: 11px; opacity: .55; }
+    @media (max-width: 640px) {
+      .inner { padding: 8px 10px; gap: 6px; font-size: 13px; }
+      .name { flex: 1 1 auto; max-width: none; font-size: 15px; }
+      .status { display: none; }
+      .dot { display: block; }
+      button { padding: 4px 9px; }
+      button.about { width: 26px; height: 26px; }
+    }
+  `;
+
+  function mountToolbar() {
+    const host = document.createElement('div');
+    host.setAttribute(UI_ATTR, '');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${CSS}</style>
+      <div class="bar" role="toolbar" aria-label="File">
+        <div class="inner">
+          <span class="name"></span>
+          <span class="dot" role="img"></span>
+          <span class="status" aria-live="polite"></span>
+          <button class="share" hidden>Share</button>
+          <button class="save primary"></button>
+          <button class="about" aria-haspopup="dialog" aria-expanded="false" title="What is this?">?</button>
+          <div class="pop" role="dialog" aria-label="About this file" hidden>
+            <h2>This is an "appfile" - a page you can save like a file</h2>
+            <p>You can make changes to this page and save it, just like any other file on your computer. You can close it and reopen it later, make multiple copies, or send it to someone else.</p>
+            <p>For more details, visit this <a href="">about page</a> or the <a href="">Github repo.</a></p>
+            <p class="env"></p>
+            <div class="actions"><button class="saveas" hidden>Save As…</button></div>
+          </div>
+        </div>
+      </div>`;
+    document.body.prepend(host);
+    const $ = sel => root.querySelector(sel);
+    ui = { host, name: $('.name'), status: $('.status'), dot: $('.dot'), save: $('.save'), share: $('.share'),
+      about: $('.about'), pop: $('.pop'), env: $('.env'), saveas: $('.saveas') };
+
+    ui.save.addEventListener('click', () => save());
+    ui.share.hidden = !canShareFiles();
+    ui.share.addEventListener('click', share);
+
+    // About popover
+    const setPop = open => {
+      ui.pop.hidden = !open;
+      ui.about.setAttribute('aria-expanded', String(open));
+    };
+    ui.about.addEventListener('click', () => setPop(ui.pop.hidden));
+    document.addEventListener('click', e => { if (!ui.pop.hidden && !e.composedPath().includes(host)) setPop(false); });
+    root.addEventListener('keydown', e => { if (e.key === 'Escape' && !ui.pop.hidden) { setPop(false); ui.about.focus(); } });
+    ui.saveas.hidden = !HAS_FS; // elsewhere the main button already saves a new copy
+    ui.saveas.addEventListener('click', () => { setPop(false); save({ saveAs: true }); });
+    ui.env.textContent = HAS_FS
+      ? 'In this browser, the first Save asks where to save the file. After that, changes will be saved automatically until you close the page. Click "Save As" (⇧⌘S) below to save a new copy.'
+      : 'This browser can\'t write to files directly, so the "Save to Downloads" button saves a new, updated copy of the file to your Downloads folder.';
+
+    applyTheme();
+    window.addEventListener('load', applyTheme); // stylesheets may finish loading after we mount
+    if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+    render();
+  }
+
+  // ---------- Theme: take the page's key color, shifted away from it a little so the bar stands out ----------
+  // Order: <meta name="theme-color"> (respecting its media query), then the html background, then body.
+  // Let the browser resolve the color (names, hex, hsl...) on a probe inside our shadow root, then read the computed
+  // value. (Reading pixels back from a canvas is blocked or noised by fingerprinting protection, e.g. in Safari.)
+  function parseColor(value) {
+    if (!value || !ui) return null;
+    const probe = document.createElement('i');
+    probe.style.color = value;
+    if (!probe.style.color) return null; // invalid color
+    ui.host.shadowRoot.appendChild(probe);
+    const computed = getComputedStyle(probe).color;
+    probe.remove();
+    let m, rgb, a = 1;
+    if ((m = computed.match(/^rgba?\(([^)]+)\)$/))) {
+      const n = m[1].split(/[\s,\/]+/).filter(Boolean).map(parseFloat);
+      rgb = n.slice(0, 3);
+      if (n.length > 3) a = n[3];
+    } else if ((m = computed.match(/^color\(srgb\s+([^)]+)\)$/))) {
+      const n = m[1].split(/[\s\/]+/).filter(Boolean).map(parseFloat);
+      rgb = n.slice(0, 3).map(c => c * 255);
+      if (n.length > 3) a = n[3];
+    } else return null; // a color space we don't convert
+    if (rgb.some(isNaN) || a === 0) return null;
+    return rgb.map(c => Math.round(c * a + 255 * (1 - a))); // flatten onto white
+  }
+
+  function keyColor() {
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+      const media = meta.getAttribute('media');
+      if (media && !matchMedia(media).matches) continue;
+      const c = parseColor(meta.getAttribute('content'));
+      if (c) return c;
+    }
+    for (const el of [document.documentElement, document.body]) {
+      const c = el && parseColor(getComputedStyle(el).backgroundColor);
+      if (c) return c;
+    }
+    const darkPage = /dark/.test(getComputedStyle(document.documentElement).colorScheme || '') && matchMedia('(prefers-color-scheme: dark)').matches;
+    return darkPage ? [18, 18, 18] : [255, 255, 255];
+  }
+
+  function luminance([r, g, b]) {
+    const lin = c => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  // After the light/dark shift, the bar is nudged toward a mid blue so it reads as AppFile's chrome rather than part of the page.
+  // Mid-tone, so it darkens light bars and lightens dark ones (adding to the shift). Set TINT_AMOUNT to 0 to turn it off.
+  const TINT = [70, 110, 210];
+  const TINT_AMOUNT = 0.05;
+
+  function applyTheme() {
+    if (!ui) return;
+    const mix = (a, b, t) => a.map((c, i) => Math.round(c + (b[i] - c) * t));
+    const css = c => `rgb(${c.join(', ')})`;
+    const key = keyColor();
+    // Shift away from the page: darken light pages, lighten dark ones (lightening a white page would change nothing).
+    const shifted = luminance(key) > 0.4 ? mix(key, [0, 0, 0], 0.05) : mix(key, [255, 255, 255], 0.12);
+    const bg = mix(shifted, TINT, TINT_AMOUNT);
+    const L = luminance(bg);
+    const dark = (1.05 / (L + 0.05)) > ((L + 0.05) / 0.05); // white text has more contrast than black
+    const fg = dark ? [244, 244, 241] : [27, 27, 25];
+    const vars = {
+      '--bg': css(bg),
+      '--fg': css(fg),
+      '--muted': dark ? 'rgba(244,244,241,.68)' : 'rgba(27,27,25,.6)',
+      '--line': dark ? 'rgba(255,255,255,.16)' : 'rgba(0,0,0,.12)',
+      '--shadow': dark ? 'rgba(0,0,0,.3)' : 'rgba(0,0,0,.06)',
+      '--btn': css(mix(bg, [255, 255, 255], dark ? 0.1 : 0.4)), // a lighter step of the bar itself, so it stays in the same family
+      '--primary': css(fg),
+      '--primary-fg': css(bg),
+      '--pop': dark ? css(mix(bg, [0, 0, 0], 0.35)) : '#ffffff',
+    };
+    for (const [k, v] of Object.entries(vars)) ui.host.style.setProperty(k, v);
+    ui.pop.classList.toggle('dark', dark);
+  }
+
+  function render() {
+    if (!ui) return;
+    const time = d => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    let text, unsaved = dirty;
+    if (notice) text = notice;
+    else if (fileHandle) {
+      text = dirty ? 'Saving…' : lastSaved ? `Saved ${time(lastSaved.at)}` : 'Saved';
+      unsaved = false;
+    } else if (dirty) text = draftsEnabled() ? 'Unsaved changes (kept in this browser for now)' : 'Unsaved changes';
+    else if (lastSaved && lastSaved.kind === 'download') text = `Downloaded a copy · ${time(lastSaved.at)}`;
+    else text = manifest && manifest.savedAt ? `Last saved ${new Date(manifest.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'No changes yet';
+    ui.status.textContent = text;
+    ui.status.classList.toggle('unsaved', unsaved);
+    ui.dot.classList.toggle('unsaved', unsaved);
+    ui.dot.setAttribute('aria-label', text);
+    ui.dot.title = text;
+    ui.name.textContent = fileName();
+    ui.name.title = fileName();
+    ui.save.textContent = HAS_FS ? 'Save' : 'Save to Downloads';
+    ui.save.title = !HAS_FS ? 'Download an updated copy of this file (⌘S)'
+      : fileHandle ? `Saving to ${fileHandle.name}` : 'Save this file (⌘S)';
+  }
+
+  // ---------- Startup ----------
+  function init() {
+    mountToolbar();
+    document.addEventListener('input', onEdit, true);
+    document.addEventListener('change', onEdit, true);
+    document.addEventListener('keydown', e => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); save({ saveAs: e.shiftKey }); }
+    });
+    window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+    if (manifestInFile) restoreDraft();
+  }
+
+  if (/<\/script/i.test(SOURCE)) console.error('[appfile] script source contains a closing script tag and cannot be inlined safely');
+
+  window.AppFile = Object.freeze({
+    version: VERSION,
+    /** Read a saved value (anything JSON can hold). */
+    get(key, fallback) { return Object.prototype.hasOwnProperty.call(data, key) ? JSON.parse(JSON.stringify(data[key])) : fallback; },
+    /** Save a value with the file. */
+    set(key, value) {
+      data[key] = value === undefined ? null : JSON.parse(JSON.stringify(value));
+      if (inBeforesave) setInBeforesave = true; // it's in the copy being serialized; marking dirty would autosave again, forever
+      else markDirty();
+    },
+    /** 'restore': values/data were replaced from a browser draft, so re-read and re-render.
+     *  'beforesave': last chance to AppFile.set() anything kept in variables. */
+    on(event, fn) { if (listeners[event]) listeners[event].push(fn); },
+    /** Tell AppFile something changed that it can't see (e.g. a canvas drawing). */
+    changed: markDirty,
+    save: () => save(),
+    saveAs: () => save({ saveAs: true }),
+    serialize: serializeUnsaved,
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #eef0ea; --card: #fcfcf9; --line: #dcdfd5; --ink: #1d211b; --muted: #687062; --soft: #f1f3ec;
+    --accent: #3f6b4a; --accent-soft: #dde8dc; --warn: #a2441f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #151714; --card: #1d201b; --line: #343a31; --ink: #e8ebe3; --muted: #9ea697; --soft: #242822;
+      --accent: #8cc49a; --accent-soft: #2a3a2d; --warn: #f19a72;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 32px 16px 80px; }
+  .from { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; margin-bottom: 18px; }
+  .mono { width: 32px; height: 32px; border-radius: 9px; background: var(--accent); color: var(--card); display: grid; place-items: center; font-weight: 700; font-size: 13px; }
+  h1 { font-size: 30px; line-height: 1.15; margin: 0 0 10px; letter-spacing: -.01em; }
+  .intro p { margin: 0 0 10px; color: var(--muted); }
+  .progress { display: flex; align-items: center; gap: 12px; margin: 18px 0 8px; font-size: 13px; color: var(--muted); }
+  .bar { flex: 1; height: 8px; border-radius: 99px; background: var(--accent-soft); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 99px; transition: width .25s; }
+
+  .done-banner { display: none; gap: 12px; align-items: flex-start; background: var(--accent-soft); border: 1px solid var(--accent); border-radius: 12px; padding: 14px 16px; margin: 18px 0 4px; }
+  .done-banner .check { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: var(--card); display: grid; place-items: center; font-weight: 700; font-size: 14px; }
+  body.is-done .done-banner { display: flex; }
+
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 24px; margin-top: 22px; }
+  @media (max-width: 520px) { section { padding: 18px 16px; } }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--accent); margin: 0 0 4px; }
+  .lead { color: var(--muted); margin: 0 0 18px; font-size: 15px; }
+  .q { margin: 0 0 22px; }
+  .q:last-child { margin-bottom: 0; }
+  .q > label, .q > .qt { display: block; font-weight: 600; margin-bottom: 6px; }
+  .req { color: var(--warn); font-weight: 400; font-size: 13px; margin-left: 4px; }
+  .help { color: var(--muted); font-size: 14px; margin: -4px 0 8px; }
+  input[type=text], input[type=email], input[type=tel], input[type=url], input[type=date], select, textarea {
+    font: inherit; color: inherit; width: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px;
+  }
+  input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  textarea { min-height: 96px; resize: vertical; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 520px) { .two { grid-template-columns: 1fr; } }
+  .two .q { margin-bottom: 0; }
+  .two + .q, .q + .two, .two + .two { margin-top: 18px; }
+  .missing input, .missing textarea, .missing .choices { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+  .missing .choices { border-radius: 10px; }
+
+  .choices { display: flex; flex-wrap: wrap; gap: 8px; }
+  .choice { position: relative; }
+  .choice input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .choice span { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 99px; padding: 7px 14px; font-size: 15px; background: var(--card); cursor: pointer; transition: background .12s, border-color .12s; }
+  .choice input:checked + span { background: var(--accent-soft); border-color: var(--accent); }
+  .choice input:checked + span::before { content: "✓"; color: var(--accent); font-weight: 700; }
+  .choice input[type=radio]:checked + span::before { content: "●"; font-size: 10px; }
+  .choice input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .slider { display: grid; grid-template-columns: 96px 1fr 96px; align-items: center; gap: 12px; margin: 10px 0; font-size: 14px; }
+  .slider span:first-child { text-align: right; }
+  .slider input { width: 100%; -webkit-appearance: none; appearance: none; background: none; height: 22px; cursor: pointer; }
+  .slider input::-webkit-slider-runnable-track { height: 4px; border-radius: 99px; background: var(--line); }
+  .slider input::-moz-range-track { height: 4px; border-radius: 99px; background: var(--line); }
+  .slider input::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; margin-top: -7px; border-radius: 50%; background: var(--accent); border: 3px solid var(--card); box-shadow: 0 0 0 1px var(--accent); }
+  .slider input::-moz-range-thumb { width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 3px solid var(--card); box-shadow: 0 0 0 1px var(--accent); }
+  .slider { background: linear-gradient(var(--line), var(--line)) center / 1px 12px no-repeat; }
+  @media (max-width: 520px) { .slider { grid-template-columns: 70px 1fr 70px; font-size: 13px; } }
+
+  .finish { border-color: var(--accent); }
+  .ready { display: flex; gap: 12px; align-items: flex-start; font-weight: 600; cursor: pointer; padding: 12px 14px; border-radius: 10px; background: var(--soft); }
+  .ready input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
+  .ready small { display: block; font-weight: 400; color: var(--muted); }
+  #missingList { color: var(--warn); font-size: 14px; margin: 10px 0 0; }
+  #missingList:empty { display: none; }
+  #missingList a { color: inherit; }
+  .next { display: none; margin-top: 16px; }
+  body.is-done .next { display: block; }
+  .next ol { margin: 8px 0 0; padding-left: 1.3em; }
+  .next li { margin: 4px 0; }
+  .fine { color: var(--muted); font-size: 13px; text-align: center; margin-top: 28px; }
+
+  @media print {
+    body { background: #fff; }
+    section { break-inside: avoid; border-color: #ccc; }
+    .progress, .ready, #missingList, .next, .fine { display: none !important; }
+    .choice span { border-color: #bbb; }
+    .choice input:not(:checked) + span { opacity: .4; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="from"><div class="mono" aria-hidden="true">JS</div>From Juniper Studio · hello@juniper.studio</div>
+
+  <div class="intro">
+    <h1>Tell us about your project</h1>
+    <p>Before our first call, it helps to know what you have in mind. There are no wrong answers, and rough notes are fine.</p>
+    <p>Click <strong>Save</strong> in the bar above to keep your answers, and come back any time. When you're done, send this file back to us.</p>
+  </div>
+
+  <div class="done-banner" role="status">
+    <div class="check" aria-hidden="true">✓</div>
+    <div><strong>Finished</strong> <span id="doneLine"></span></div>
+  </div>
+
+  <div class="progress"><div class="bar"><i id="barFill"></i></div><span id="progressText"></span></div>
+
+  <form id="form" autocomplete="on" onsubmit="return false">
+    <section>
+      <h2>About you</h2>
+      <p class="lead">So we know who we're talking to.</p>
+      <div class="two">
+        <div class="q" data-q="Your name" data-required><label for="name">Your name<span class="req">required</span></label><input type="text" id="name" autocomplete="name"></div>
+        <div class="q" data-q="Business"><label for="business">Business or organization</label><input type="text" id="business" autocomplete="organization"></div>
+      </div>
+      <div class="two">
+        <div class="q" data-q="Email" data-required><label for="email">Email<span class="req">required</span></label><input type="email" id="email" autocomplete="email"></div>
+        <div class="q" data-q="Phone"><label for="phone">Phone</label><input type="tel" id="phone" autocomplete="tel"></div>
+      </div>
+      <div class="q" data-q="Website" style="margin-top:18px"><label for="website">Current website, if you have one</label><input type="url" id="website" placeholder="https://"></div>
+    </section>
+
+    <section>
+      <h2>The project</h2>
+      <p class="lead">The big picture first. We'll get into details on the call.</p>
+      <div class="q" data-q="What you need" data-required>
+        <div class="qt">What do you need help with?<span class="req">required</span></div>
+        <p class="help">Pick as many as apply.</p>
+        <div class="choices">
+          <label class="choice"><input type="checkbox" id="need-identity"><span>Logo &amp; identity</span></label>
+          <label class="choice"><input type="checkbox" id="need-website"><span>Website</span></label>
+          <label class="choice"><input type="checkbox" id="need-packaging"><span>Packaging</span></label>
+          <label class="choice"><input type="checkbox" id="need-print"><span>Print &amp; signage</span></label>
+          <label class="choice"><input type="checkbox" id="need-social"><span>Social templates</span></label>
+          <label class="choice"><input type="checkbox" id="need-unsure"><span>Not sure yet</span></label>
+        </div>
+      </div>
+      <div class="q" data-q="About the project" data-required>
+        <label for="about">In a few sentences, what's the project?<span class="req">required</span></label>
+        <textarea id="about" placeholder="What's happening, and why now?"></textarea>
+      </div>
+      <div class="q" data-q="Audience">
+        <label for="audience">Who is it for?</label>
+        <p class="help">Your customers, members, readers… whoever you most want to reach.</p>
+        <textarea id="audience"></textarea>
+      </div>
+      <div class="q" data-q="Success">
+        <label for="success">A year from now, what would make this a success?</label>
+        <textarea id="success"></textarea>
+      </div>
+    </section>
+
+    <section>
+      <h2>Look &amp; feel</h2>
+      <p class="lead">Drag each slider toward the side that feels more like you. The middle is fine too.</p>
+      <div class="q" data-q="Style sliders" data-sliders>
+        <div class="slider"><span>Classic</span><input type="range" id="s-era" min="0" max="100" value="50" aria-label="Classic to modern"><span>Modern</span></div>
+        <div class="slider"><span>Playful</span><input type="range" id="s-tone" min="0" max="100" value="50" aria-label="Playful to serious"><span>Serious</span></div>
+        <div class="slider"><span>Minimal</span><input type="range" id="s-density" min="0" max="100" value="50" aria-label="Minimal to expressive"><span>Expressive</span></div>
+        <div class="slider"><span>Quiet</span><input type="range" id="s-volume" min="0" max="100" value="50" aria-label="Quiet to bold"><span>Bold</span></div>
+        <div class="slider"><span>Handmade</span><input type="range" id="s-craft" min="0" max="100" value="50" aria-label="Handmade to polished"><span>Polished</span></div>
+      </div>
+      <div class="q" data-q="Inspiration">
+        <label for="loves">Brands, sites or things you love the look of</label>
+        <p class="help">Links are great. A sentence on what you like about each is even better.</p>
+        <textarea id="loves"></textarea>
+      </div>
+      <div class="q" data-q="Avoid">
+        <label for="avoid">Anything you definitely don't want?</label>
+        <textarea id="avoid" style="min-height:64px"></textarea>
+      </div>
+    </section>
+
+    <section>
+      <h2>Budget &amp; timing</h2>
+      <p class="lead">A rough range helps us suggest the right scope. It's not a commitment.</p>
+      <div class="q" data-q="Budget" data-required>
+        <div class="qt">Budget range<span class="req">required</span></div>
+        <div class="choices">
+          <label class="choice"><input type="radio" name="budget" id="budget-1" value="under-2500"><span>Under $2,500</span></label>
+          <label class="choice"><input type="radio" name="budget" id="budget-2" value="2500-5000"><span>$2,500–5,000</span></label>
+          <label class="choice"><input type="radio" name="budget" id="budget-3" value="5000-10000"><span>$5,000–10,000</span></label>
+          <label class="choice"><input type="radio" name="budget" id="budget-4" value="10000-plus"><span>$10,000+</span></label>
+          <label class="choice"><input type="radio" name="budget" id="budget-5" value="unsure"><span>Not sure yet</span></label>
+        </div>
+      </div>
+      <div class="two">
+        <div class="q" data-q="Launch date"><label for="launch">Ideal launch date</label><input type="date" id="launch"></div>
+        <div class="q" data-q="Deadline">
+          <div class="qt">Is that date…</div>
+          <div class="choices">
+            <label class="choice"><input type="radio" name="firm" id="firm-fixed" value="fixed"><span>Fixed</span></label>
+            <label class="choice"><input type="radio" name="firm" id="firm-flexible" value="flexible"><span>Flexible</span></label>
+          </div>
+        </div>
+      </div>
+      <div class="q" data-q="Referral" style="margin-top:18px">
+        <label for="referral">How did you hear about us?</label>
+        <select id="referral">
+          <option value="" selected>Choose one</option>
+          <option>A friend or colleague</option>
+          <option>Saw your work somewhere</option>
+          <option>Search</option>
+          <option>Instagram</option>
+          <option>Other</option>
+        </select>
+      </div>
+    </section>
+
+    <section class="finish">
+      <h2>Wrapping up</h2>
+      <div class="q" data-q="Anything else">
+        <label for="anything">Anything else we should know?</label>
+        <textarea id="anything" style="min-height:64px"></textarea>
+      </div>
+      <label class="ready"><input type="checkbox" id="done"><span>I'm finished, and this is ready to send back<small>You can still make changes afterwards.</small></span></label>
+      <input type="hidden" id="doneAt">
+      <p id="missingList" aria-live="polite"></p>
+      <div class="next">
+        <strong>Thank you! Two last steps:</strong>
+        <ol>
+          <li>Click <strong>Save</strong> in the bar at the top so your answers are in the file.</li>
+          <li>Email the saved file to <strong>hello@juniper.studio</strong>, or use <strong>Share</strong> if you see it.</li>
+        </ol>
+      </div>
+    </section>
+  </form>
+
+  <p class="fine">This form is a single file. Your answers are stored inside it and go only where you send it.</p>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const questions = [...document.querySelectorAll('[data-q]')];
+
+  function answered(q) {
+    if (q.hasAttribute('data-sliders')) return [...q.querySelectorAll('input[type=range]')].some(r => r.value !== '50');
+    return [...q.querySelectorAll('input, textarea, select')].some(el =>
+      el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.value.trim() !== '');
+  }
+
+  function missing() {
+    return questions.filter(q => q.hasAttribute('data-required') && !answered(q));
+  }
+
+  function update() {
+    const n = questions.filter(answered).length;
+    $('barFill').style.width = (100 * n / questions.length) + '%';
+    $('progressText').textContent = `${n} of ${questions.length} answered`;
+    questions.forEach(q => { if (answered(q)) q.classList.remove('missing'); });
+    const isDone = $('done').checked;
+    document.body.classList.toggle('is-done', isDone);
+    if (isDone) {
+      const who = $('name').value.trim(), when = $('doneAt').value;
+      $('doneLine').textContent = [who && `by ${who}`, when && `on ${new Date(when).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })}`].filter(Boolean).join(' ') + '.';
+      $('missingList').textContent = '';
+    }
+  }
+
+  function setHidden(v) {
+    $('doneAt').value = v;
+    $('doneAt').dispatchEvent(new Event('input', { bubbles: true })); // so AppFile notices
+  }
+  function uncheckDone() {
+    $('done').checked = false;
+    $('done').dispatchEvent(new Event('change', { bubbles: true }));
+    setHidden('');
+  }
+
+  $('done').addEventListener('change', () => {
+    if (!$('done').checked) { setHidden(''); update(); return; }
+    const m = missing();
+    if (m.length) {
+      $('done').checked = false;
+      m.forEach(q => q.classList.add('missing'));
+      $('missingList').innerHTML = 'Almost there. Still needed: ' + m.map(q => {
+        const target = q.querySelector('input, textarea');
+        return `<a href="#${target.id}">${q.dataset.q.toLowerCase()}</a>`;
+      }).join(', ') + '.';
+      m[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+    setHidden(new Date().toISOString());
+    update();
+  });
+  $('missingList').addEventListener('click', e => {
+    const a = e.target.closest('a'); if (!a) return;
+    e.preventDefault();
+    const el = document.querySelector(a.getAttribute('href'));
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.focus({ preventScroll: true });
+  });
+
+  // Clearing a required answer after finishing reopens the form.
+  function onEdit(e) {
+    if (e.target !== $('done') && $('done').checked && missing().length) uncheckDone();
+    update();
+  }
+  $('form').addEventListener('input', onEdit);
+  $('form').addEventListener('change', onEdit);
+  AppFile.on('restore', update);
+
+  // Messages from the last session don't come back with the file.
+  $('missingList').textContent = '';
+  questions.forEach(q => q.classList.remove('missing'));
+  update();
+})();
+</script>
+</body>
+</html>

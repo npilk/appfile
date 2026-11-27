@@ -1,0 +1,1121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apartment Hunt</title>
+<meta name="theme-color" content="#f7f6f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
+<script id="appfile-script">
+/*! AppFile v0.1.0: turns a single HTML file into a document that saves itself.
+ *
+ * Add one tag to a tool:   <script src="appfile.js">   (in <head>, before the tool's own scripts)
+ * (This file never contains a closing script tag, so it can also be pasted inline into a page as-is.)
+ *
+ * - Inputs, selects and textareas are saved automatically. Opt out with data-nosave;
+ *   opt other elements (e.g. contenteditable) in with data-save. Passwords are never saved.
+ * - Tool data that isn't a form field: AppFile.get(key, fallback) / AppFile.set(key, value).
+ * - Save writes a new copy of the page: current input values are written into the HTML,
+ *   tool data goes in a JSON block, and this script is inlined so the file stands alone.
+ * - Chrome/Edge: pick the file once per session, then changes save automatically.
+ *   Other browsers: Save downloads a copy; unsaved changes are kept (encrypted) in the browser.
+ *
+ * Rule for tool code: render by *replacing* content (container.innerHTML = ...), not appending,
+ * because the saved page already contains whatever was on screen.
+ */
+(function appfile() {
+  /* Notes for AI assistants (and anyone) writing or editing a tool that uses AppFile.
+   * This comment is inside the function so it travels with every saved file. Full guide: docs/LLM-GUIDE.md.
+   *
+   * - On Save, the page is written as it looks now; when the file reopens, the tool's scripts run again on top
+   *   of that. So: render by replacing (el.innerHTML = ..., replaceChildren), never by appending; compute
+   *   derived output on startup; clear toasts/dialogs/spinners on startup.
+   * - Fixed form fields: plain inputs with an id. Lists/records: AppFile.get(key, fallback) / AppFile.set(key, value),
+   *   JSON only, one key per document. Generated inputs, filters and search boxes: data-nosave.
+   * - Call AppFile.set only for real edits, not while loading or rendering (it marks the file unsaved).
+   *   Register AppFile.on('restore', ...) at startup to re-read data and re-render after a browser draft is restored.
+   *   After setting el.value in code, dispatch an 'input' event or call AppFile.changed().
+   * - The toolbar is a sticky bar prepended to body: keep flex/grid layouts and 100vh off body itself.
+   * - Not captured: canvas pixels, iframes, shadow DOM, file inputs, state held only in JS variables.
+   * - In a saved file, #appfile-data and the input values are the person's data: keep them, and migrate shapes in
+   *   code. Don't edit #appfile-manifest. To upgrade, replace this script's contents and keep id="appfile-script".
+   * - Changing this script: keep all code inside this function (saved files inline appfile.toString()), never
+   *   write a closing script tag anywhere in it, make no network requests, keep reading format 1 files,
+   *   and change VERSION.
+   * - When designing a page to be an appfile and run this script, consider that the toolbar will be rendered 
+   *   at the top of the page. Try to avoid layouts that would lead to multiple "nested" toolbars and confuse users. 
+   *   Also consider the max-width of the toolbar content and keep page content narrower to preserve visual hierarchy.
+   */
+  'use strict';
+  if (window.AppFile) return;
+
+  const VERSION = '0.1.0';
+  const SOURCE = '(' + appfile.toString() + ')();';
+  const TRACKED = 'input, select, textarea, [data-save]';
+  const UI_ATTR = 'data-appfile-ui';
+  const NEVER_SAVED = new Set(['password', 'file', 'submit', 'button', 'reset', 'image']);
+  const HAS_FS = typeof window.showSaveFilePicker === 'function';
+
+  const ownScript = document.currentScript;
+  if (ownScript) ownScript.id = 'appfile-script';
+
+  // ---------- State ----------
+  let manifest = readJSON('appfile-manifest');      // null until the file has been saved once
+  let data = readJSON('appfile-data') || {};
+  const manifestInFile = !!manifest;
+  let dirty = false;
+  let fileHandle = null;
+  let lastSaved = null;     // { kind: 'file' | 'download', at: Date }
+  let notice = '';          // one-off status message
+  let autosaveTimer = null, draftTimer = null, saving = null, sharing = false;
+  let inBeforesave = false, setInBeforesave = false;  // AppFile.set from a beforesave handler goes into the file being written
+  const listeners = { restore: [], beforesave: [] };
+  let ui = null;
+
+  function readJSON(id) {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    try { return JSON.parse(el.textContent || 'null'); }
+    catch (e) { console.warn(`[appfile] couldn't parse #${id}`, e); return null; }
+  }
+
+  // JSON that is safe inside a <script> block: no way to close the tag early.
+  function safeJSON(value) {
+    return JSON.stringify(value, null, 2)
+      .replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  }
+
+  function randomId() {
+    if (crypto.randomUUID) { try { return crypto.randomUUID(); } catch (e) {} }
+    return [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // ---------- Which elements are saved ----------
+  function isSaved(el) {
+    if (el.closest(`[${UI_ATTR}]`) || el.closest('[data-nosave]')) return false;
+    return !(el.tagName === 'INPUT' && NEVER_SAVED.has((el.type || '').toLowerCase()));
+  }
+
+  function trackedElements(root) {
+    return [...root.querySelectorAll(TRACKED)];
+  }
+
+  // Stable keys for restoring drafts: id, else name (+value for radios/checkboxes), de-duplicated.
+  function keyedElements() {
+    const seen = new Map(), out = [];
+    for (const el of trackedElements(document)) {
+      if (!isSaved(el)) continue;
+      let key = el.id ? `#${el.id}` : '';
+      if (!key && el.name) key = (el.type === 'radio' || el.type === 'checkbox') ? `@${el.name}=${el.value}` : `@${el.name}`;
+      if (!key) continue;
+      const n = seen.get(key) || 0;
+      seen.set(key, n + 1);
+      out.push([n ? `${key}~${n}` : key, el]);
+    }
+    return out;
+  }
+
+  function getValue(el) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return el.checked;
+    if (el.tagName === 'SELECT' && el.multiple) return [...el.selectedOptions].map(o => o.value);
+    if (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') return el.value;
+    return el.innerHTML; // [data-save] on contenteditable etc.
+  }
+
+  function setValue(el, v) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) el.checked = !!v;
+    else if (el.tagName === 'SELECT' && el.multiple) [...el.options].forEach(o => { o.selected = Array.isArray(v) && v.includes(o.value); });
+    else if (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA') el.value = v;
+    else { el.innerHTML = v; sanitize(el); }
+  }
+
+  // Write an element's current value into its HTML (on the clone that becomes the saved file).
+  function bake(live, copy) {
+    if (live.tagName === 'INPUT') {
+      if (live.type === 'checkbox' || live.type === 'radio') copy.toggleAttribute('checked', live.checked);
+      else copy.setAttribute('value', live.value);
+    } else if (live.tagName === 'TEXTAREA') {
+      copy.textContent = live.value;
+    } else if (live.tagName === 'SELECT') {
+      const liveOpts = [...live.querySelectorAll('option')], copyOpts = [...copy.querySelectorAll('option')];
+      liveOpts.forEach((o, i) => copyOpts[i] && copyOpts[i].toggleAttribute('selected', o.selected));
+    }
+    // [data-save] elements: the clone already holds their current content.
+  }
+
+  // User-editable rich content must not be able to smuggle code into the saved file.
+  function sanitize(root) {
+    root.querySelectorAll('script, iframe, object, embed, link, meta, base').forEach(n => n.remove());
+    for (const n of [root, ...root.querySelectorAll('*')]) {
+      for (const a of [...n.attributes]) {
+        if (/^on/i.test(a.name) || (/^(href|src|xlink:href|action|formaction)$/i.test(a.name) && /^\s*javascript:/i.test(a.value))) {
+          n.removeAttribute(a.name);
+        }
+      }
+    }
+  }
+
+  // ---------- Serialize: the page as it is now, as a standalone file ----------
+  function serialize() {
+    setInBeforesave = false;
+    inBeforesave = true;
+    try { listeners.beforesave.forEach(fn => { try { fn(); } catch (e) { console.error(e); } }); }
+    finally { inBeforesave = false; }
+    const now = new Date().toISOString();
+    if (!manifest) manifest = { format: 1, id: randomId(), key: newKey(), created: now };
+    manifest.savedAt = now;
+    manifest.appfileVersion = VERSION;
+
+    const live = trackedElements(document);
+    const clone = document.documentElement.cloneNode(true);
+    const copies = trackedElements(clone);
+    if (live.length !== copies.length) throw new Error('Page changed during save; try again.');
+    live.forEach((el, i) => {
+      if (isSaved(el)) bake(el, copies[i]);
+      else if (el.type === 'password') copies[i].removeAttribute('value');
+    });
+    clone.querySelectorAll(`[${UI_ATTR}]`).forEach(n => n.remove());
+    clone.querySelectorAll('[data-save]').forEach(sanitize);
+
+    // Inline this script so the saved file needs nothing else.
+    let rt = clone.querySelector('#appfile-script');
+    if (!rt) { rt = document.createElement('script'); rt.id = 'appfile-script'; (clone.querySelector('head') || clone).prepend(rt); }
+    if (rt.hasAttribute('src') || !rt.textContent.trim()) {
+      const inline = document.createElement('script');
+      inline.id = 'appfile-script';
+      inline.textContent = SOURCE;
+      rt.replaceWith(inline);
+      rt = inline;
+    }
+    setBlock(clone, rt, 'appfile-manifest', manifest);
+    setBlock(clone, rt, 'appfile-data', data);
+
+    const doctype = document.doctype ? `<!DOCTYPE ${document.doctype.name}>\n` : '';
+    return doctype + clone.outerHTML;
+  }
+
+  // For serializes that don't write the file (Share, AppFile.serialize): data set in beforesave isn't saved yet.
+  function serializeUnsaved() {
+    const html = serialize();
+    if (setInBeforesave) markDirty();
+    return html;
+  }
+
+  function setBlock(clone, before, id, value) {
+    let el = clone.querySelector(`#${id}`);
+    if (!el) {
+      el = document.createElement('script');
+      el.type = 'application/json';
+      el.id = id;
+      before.parentNode.insertBefore(el, before);
+    }
+    el.textContent = safeJSON(value);
+  }
+
+  // ---------- Saving ----------
+  // Like a desktop app: the toolbar shows the file's name, and it changes only when you save under a new name.
+  function fileName() {
+    if (fileHandle) return fileHandle.name;
+    const opened = openedFileName();
+    if (opened) return opened;
+    const base = [...(document.title || '')].filter(ch => ch.charCodeAt(0) >= 32 && !'/\\:*?"<>|'.includes(ch)).join('')
+      .replace(/\s+/g, ' ').trim().replace(/^\.+/, '').slice(0, 120);
+    return `${base || 'Untitled'}.html`;
+  }
+
+  function displayName() { return fileName().replace(/\.html?$/i, ''); }
+
+  // The name of the file this page was opened from, if it's a local file.
+  function openedFileName() {
+    if (location.protocol !== 'file:') return '';
+    const last = decodeURIComponent(location.pathname.split('/').pop() || '');
+    return /\.html?$/i.test(last) ? last : '';
+  }
+
+  // Save: ask where the first time (Chrome/Edge), then keep writing to that file.
+  // Save As: always ask; the new file becomes the current one and gets its own identity.
+  async function save({ interactive = true, saveAs = false } = {}) {
+    if (saving) return saving;
+    saving = (async () => {
+      clearTimeout(autosaveTimer);
+      if (HAS_FS && (fileHandle || interactive)) {
+        try {
+          if (!fileHandle || saveAs) {
+            const handle = await window.showSaveFilePicker({
+              suggestedName: fileName(),
+              types: [{ description: 'HTML file', accept: { 'text/html': ['.html', '.htm'] } }],
+            });
+            if (saveAs) {
+              if (!fileHandle || !(await handle.isSameEntry(fileHandle))) forkIdentity();
+            } else {
+              const existing = await (await handle.getFile()).text();
+              const looksRight = !existing.trim() || (manifest && existing.includes(manifest.id)) || handle.name === openedFileName();
+              if (!looksRight && !confirm(`"${handle.name}" doesn't look like this file. Replace it anyway?`)) return false;
+            }
+            fileHandle = handle;
+          }
+          const html = serialize();
+          const w = await fileHandle.createWritable();
+          await w.write(html);
+          await w.close();
+          afterSave('file');
+          return true;
+        } catch (e) {
+          if (e.name === 'AbortError') return false;
+          console.error('[appfile]', e);
+          fileHandle = null;
+          notice = `Couldn't save to the file (${e.message})`;
+          render();
+          return false;
+        }
+      }
+      if (!interactive) return false;
+      download(serialize());
+      afterSave('download');
+      return true;
+    })();
+    try { return await saving; } finally { saving = null; }
+  }
+
+  // A saved-as copy is a new document: new ID and key, so its browser drafts never mix with the original's.
+  // The original's draft is dropped, since those changes now live in the new file.
+  function forkIdentity() {
+    if (!manifest) return;
+    clearDraft();
+    manifest = { ...manifest, id: randomId(), key: newKey(), created: new Date().toISOString() };
+  }
+
+  function afterSave(kind) {
+    dirty = false;
+    notice = '';
+    lastSaved = { kind, at: new Date() };
+    if (kind === 'file') clearDraft();
+    else writeDraft(manifest.savedAt); // the original file is still older; keep its changes recoverable
+    render();
+  }
+
+  function download(html) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    a.download = fileName();
+    a.setAttribute(UI_ATTR, '');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  async function share() {
+    if (sharing) return; // the share sheet is still open
+    sharing = true;
+    const file = new File([serializeUnsaved()], fileName(), { type: 'text/html' });
+    try { await navigator.share({ files: [file], title: displayName() }); }
+    catch (e) { if (e.name !== 'AbortError') { notice = `Couldn't share (${e.message})`; render(); } }
+    finally { sharing = false; }
+  }
+
+  function canShareFiles() {
+    try { return !!navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.html', { type: 'text/html' })] }); }
+    catch (e) { return false; }
+  }
+
+  // ---------- Drafts: unsaved changes kept in this browser, encrypted with a key stored in the file ----------
+  // Browsers let every local file share one storage area, so another HTML file could read plain drafts.
+  function newKey() { return b64encode(crypto.getRandomValues(new Uint8Array(32))); }
+  function draftsEnabled() { return manifestInFile && manifest && manifest.key && crypto.subtle && storageOK(); }
+  function storageOK() { try { return !!window.localStorage; } catch (e) { return false; } }
+  function draftKey() { return `appfile-draft:${manifest.id}`; }
+
+  function b64encode(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64decode(str) { return Uint8Array.from(atob(str), c => c.charCodeAt(0)); }
+  function aesKey() { return crypto.subtle.importKey('raw', b64decode(manifest.key), 'AES-GCM', false, ['encrypt', 'decrypt']); }
+
+  async function writeDraft(savedAt) {
+    if (!draftsEnabled()) return;
+    try {
+      const values = {};
+      for (const [key, el] of keyedElements()) values[key] = getValue(el);
+      const payload = { savedAt: savedAt || new Date().toISOString(), values, data };
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(), new TextEncoder().encode(JSON.stringify(payload)));
+      localStorage.setItem(draftKey(), JSON.stringify({ iv: b64encode(iv), ct: b64encode(new Uint8Array(ct)) }));
+    } catch (e) { console.warn('[appfile] draft not saved', e); }
+  }
+
+  async function readDraft() {
+    if (!draftsEnabled()) return null;
+    try {
+      const raw = localStorage.getItem(draftKey());
+      if (!raw) return null;
+      const { iv, ct } = JSON.parse(raw);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(iv) }, await aesKey(), b64decode(ct));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch (e) { console.warn('[appfile] draft unreadable', e); return null; }
+  }
+
+  function clearDraft() { try { if (manifest) localStorage.removeItem(draftKey()); } catch (e) {} }
+
+  async function restoreDraft() {
+    const draft = await readDraft();
+    if (!draft || !(draft.savedAt > (manifest.savedAt || ''))) return;
+    const byKey = new Map(keyedElements());
+    for (const [key, v] of Object.entries(draft.values || {})) {
+      const el = byKey.get(key);
+      if (!el) continue;
+      setValue(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    data = draft.data || {};
+    listeners.restore.forEach(fn => { try { fn(); } catch (e) { console.error(e); } });
+    dirty = true;
+    notice = 'Restored unsaved changes';
+    render();
+  }
+
+  // ---------- Change tracking ----------
+  function markDirty() {
+    dirty = true;
+    notice = '';
+    render();
+    if (fileHandle) { clearTimeout(autosaveTimer); autosaveTimer = setTimeout(() => save({ interactive: false }), 700); }
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => writeDraft(), 250);
+  }
+
+  function onEdit(e) {
+    const el = e.target;
+    if (el && el.closest && el.matches && (el.matches(TRACKED) || el.closest('[data-save]')) && isSaved(el.closest('[data-save]') || el)) markDirty();
+  }
+
+  // ---------- Toolbar ----------
+  // Colors come from the page (see applyTheme); these are just fallbacks.
+  const CSS = `
+    :host { all: initial; display: block; position: sticky; top: 0; z-index: 2147483000;
+      font: 13px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --bg: #ffffff; --fg: #1b1b19; --muted: rgba(27,27,25,.6); --line: rgba(0,0,0,.12); --shadow: rgba(0,0,0,.06); --btn: #f8f8f8;
+      --primary: #1b1b19; --primary-fg: #ffffff; --pop: #ffffff; --unsaved: #c27c00; --saved: #3a9a6a; }
+    @media print { :host { display: none !important; } }
+    * { box-sizing: border-box; }
+    .bar { background: var(--bg); color: var(--fg); border-bottom: 1px solid var(--line); box-shadow: 0 1px 4px var(--shadow); }
+    .inner { position: relative; display: flex; align-items: center; gap: 10px; max-width: 1280px; margin: 0 auto; padding: 10px 20px; font-size: 14px; }
+    .name { flex: 0 1 auto; min-width: 0; max-width: 420px; font-size: 16px; font-weight: 600; padding: 4px 2px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status.unsaved { color: var(--fg); }
+    .dot { display: none; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--saved); }
+    .dot.unsaved { background: var(--unsaved); }
+    .spacer { display: none; flex: 1 1 auto; }
+    button { flex: none; font: inherit; color: var(--fg); background: var(--btn); border: 1px solid transparent; border-radius: 7px;
+      padding: 5px 13px; cursor: pointer; white-space: nowrap; }
+    button:hover { filter: brightness(.96); }
+    button:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+    button.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    button.about { width: 28px; height: 28px; padding: 0; border-radius: 50%; font-weight: 600; }
+    .pop { position: absolute; top: calc(100% + 6px); right: 12px; width: min(320px, calc(100vw - 24px)); padding: 14px 16px;
+      background: var(--pop); color: #1b1b19; border: 1px solid rgba(0,0,0,.08); border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0,0,0,.18), 0 2px 6px rgba(0,0,0,.08); font-size: 13px; line-height: 1.45; }
+    .pop[hidden] { display: none; }
+    .pop.dark { color: #f2f2ef; border-color: rgba(255,255,255,.1); }
+    .pop h2 { font-size: 14px; margin: 0 0 6px; }
+    .pop p { margin: 0 0 10px; }
+    .pop .env { opacity: .75; }
+    .pop .actions { display: flex; gap: 8px; margin: 2px 0 12px; }
+    .pop .actions button { color: inherit; background: transparent; border-color: currentColor; opacity: .85; }
+    .pop .foot { margin: 0; font-size: 11px; opacity: .55; }
+    @media (max-width: 640px) {
+      .inner { padding: 8px 10px; gap: 6px; font-size: 13px; }
+      .name { flex: 1 1 auto; max-width: none; font-size: 15px; }
+      .status { display: none; }
+      .dot { display: block; }
+      button { padding: 4px 9px; }
+      button.about { width: 26px; height: 26px; }
+    }
+  `;
+
+  function mountToolbar() {
+    const host = document.createElement('div');
+    host.setAttribute(UI_ATTR, '');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${CSS}</style>
+      <div class="bar" role="toolbar" aria-label="File">
+        <div class="inner">
+          <span class="name"></span>
+          <span class="dot" role="img"></span>
+          <span class="status" aria-live="polite"></span>
+          <button class="share" hidden>Share</button>
+          <button class="save primary"></button>
+          <button class="about" aria-haspopup="dialog" aria-expanded="false" title="What is this?">?</button>
+          <div class="pop" role="dialog" aria-label="About this file" hidden>
+            <h2>This is an "appfile" - a page you can save like a file</h2>
+            <p>You can make changes to this page and save it, just like any other file on your computer. You can close it and reopen it later, make multiple copies, or send it to someone else.</p>
+            <p>For more details, visit this <a href="">about page</a> or the <a href="">Github repo.</a></p>
+            <p class="env"></p>
+            <div class="actions"><button class="saveas" hidden>Save As…</button></div>
+          </div>
+        </div>
+      </div>`;
+    document.body.prepend(host);
+    const $ = sel => root.querySelector(sel);
+    ui = { host, name: $('.name'), status: $('.status'), dot: $('.dot'), save: $('.save'), share: $('.share'),
+      about: $('.about'), pop: $('.pop'), env: $('.env'), saveas: $('.saveas') };
+
+    ui.save.addEventListener('click', () => save());
+    ui.share.hidden = !canShareFiles();
+    ui.share.addEventListener('click', share);
+
+    // About popover
+    const setPop = open => {
+      ui.pop.hidden = !open;
+      ui.about.setAttribute('aria-expanded', String(open));
+    };
+    ui.about.addEventListener('click', () => setPop(ui.pop.hidden));
+    document.addEventListener('click', e => { if (!ui.pop.hidden && !e.composedPath().includes(host)) setPop(false); });
+    root.addEventListener('keydown', e => { if (e.key === 'Escape' && !ui.pop.hidden) { setPop(false); ui.about.focus(); } });
+    ui.saveas.hidden = !HAS_FS; // elsewhere the main button already saves a new copy
+    ui.saveas.addEventListener('click', () => { setPop(false); save({ saveAs: true }); });
+    ui.env.textContent = HAS_FS
+      ? 'In this browser, the first Save asks where to save the file. After that, changes will be saved automatically until you close the page. Click "Save As" (⇧⌘S) below to save a new copy.'
+      : 'This browser can\'t write to files directly, so the "Save to Downloads" button saves a new, updated copy of the file to your Downloads folder.';
+
+    applyTheme();
+    window.addEventListener('load', applyTheme); // stylesheets may finish loading after we mount
+    if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+    render();
+  }
+
+  // ---------- Theme: take the page's key color, shifted away from it a little so the bar stands out ----------
+  // Order: <meta name="theme-color"> (respecting its media query), then the html background, then body.
+  // Let the browser resolve the color (names, hex, hsl...) on a probe inside our shadow root, then read the computed
+  // value. (Reading pixels back from a canvas is blocked or noised by fingerprinting protection, e.g. in Safari.)
+  function parseColor(value) {
+    if (!value || !ui) return null;
+    const probe = document.createElement('i');
+    probe.style.color = value;
+    if (!probe.style.color) return null; // invalid color
+    ui.host.shadowRoot.appendChild(probe);
+    const computed = getComputedStyle(probe).color;
+    probe.remove();
+    let m, rgb, a = 1;
+    if ((m = computed.match(/^rgba?\(([^)]+)\)$/))) {
+      const n = m[1].split(/[\s,\/]+/).filter(Boolean).map(parseFloat);
+      rgb = n.slice(0, 3);
+      if (n.length > 3) a = n[3];
+    } else if ((m = computed.match(/^color\(srgb\s+([^)]+)\)$/))) {
+      const n = m[1].split(/[\s\/]+/).filter(Boolean).map(parseFloat);
+      rgb = n.slice(0, 3).map(c => c * 255);
+      if (n.length > 3) a = n[3];
+    } else return null; // a color space we don't convert
+    if (rgb.some(isNaN) || a === 0) return null;
+    return rgb.map(c => Math.round(c * a + 255 * (1 - a))); // flatten onto white
+  }
+
+  function keyColor() {
+    for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
+      const media = meta.getAttribute('media');
+      if (media && !matchMedia(media).matches) continue;
+      const c = parseColor(meta.getAttribute('content'));
+      if (c) return c;
+    }
+    for (const el of [document.documentElement, document.body]) {
+      const c = el && parseColor(getComputedStyle(el).backgroundColor);
+      if (c) return c;
+    }
+    const darkPage = /dark/.test(getComputedStyle(document.documentElement).colorScheme || '') && matchMedia('(prefers-color-scheme: dark)').matches;
+    return darkPage ? [18, 18, 18] : [255, 255, 255];
+  }
+
+  function luminance([r, g, b]) {
+    const lin = c => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  // After the light/dark shift, the bar is nudged toward a mid blue so it reads as AppFile's chrome rather than part of the page.
+  // Mid-tone, so it darkens light bars and lightens dark ones (adding to the shift). Set TINT_AMOUNT to 0 to turn it off.
+  const TINT = [70, 110, 210];
+  const TINT_AMOUNT = 0.05;
+
+  function applyTheme() {
+    if (!ui) return;
+    const mix = (a, b, t) => a.map((c, i) => Math.round(c + (b[i] - c) * t));
+    const css = c => `rgb(${c.join(', ')})`;
+    const key = keyColor();
+    // Shift away from the page: darken light pages, lighten dark ones (lightening a white page would change nothing).
+    const shifted = luminance(key) > 0.4 ? mix(key, [0, 0, 0], 0.05) : mix(key, [255, 255, 255], 0.12);
+    const bg = mix(shifted, TINT, TINT_AMOUNT);
+    const L = luminance(bg);
+    const dark = (1.05 / (L + 0.05)) > ((L + 0.05) / 0.05); // white text has more contrast than black
+    const fg = dark ? [244, 244, 241] : [27, 27, 25];
+    const vars = {
+      '--bg': css(bg),
+      '--fg': css(fg),
+      '--muted': dark ? 'rgba(244,244,241,.68)' : 'rgba(27,27,25,.6)',
+      '--line': dark ? 'rgba(255,255,255,.16)' : 'rgba(0,0,0,.12)',
+      '--shadow': dark ? 'rgba(0,0,0,.3)' : 'rgba(0,0,0,.06)',
+      '--btn': css(mix(bg, [255, 255, 255], dark ? 0.1 : 0.4)), // a lighter step of the bar itself, so it stays in the same family
+      '--primary': css(fg),
+      '--primary-fg': css(bg),
+      '--pop': dark ? css(mix(bg, [0, 0, 0], 0.35)) : '#ffffff',
+    };
+    for (const [k, v] of Object.entries(vars)) ui.host.style.setProperty(k, v);
+    ui.pop.classList.toggle('dark', dark);
+  }
+
+  function render() {
+    if (!ui) return;
+    const time = d => d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    let text, unsaved = dirty;
+    if (notice) text = notice;
+    else if (fileHandle) {
+      text = dirty ? 'Saving…' : lastSaved ? `Saved ${time(lastSaved.at)}` : 'Saved';
+      unsaved = false;
+    } else if (dirty) text = draftsEnabled() ? 'Unsaved changes (kept in this browser for now)' : 'Unsaved changes';
+    else if (lastSaved && lastSaved.kind === 'download') text = `Downloaded a copy · ${time(lastSaved.at)}`;
+    else text = manifest && manifest.savedAt ? `Last saved ${new Date(manifest.savedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'No changes yet';
+    ui.status.textContent = text;
+    ui.status.classList.toggle('unsaved', unsaved);
+    ui.dot.classList.toggle('unsaved', unsaved);
+    ui.dot.setAttribute('aria-label', text);
+    ui.dot.title = text;
+    ui.name.textContent = fileName();
+    ui.name.title = fileName();
+    ui.save.textContent = HAS_FS ? 'Save' : 'Save to Downloads';
+    ui.save.title = !HAS_FS ? 'Download an updated copy of this file (⌘S)'
+      : fileHandle ? `Saving to ${fileHandle.name}` : 'Save this file (⌘S)';
+  }
+
+  // ---------- Startup ----------
+  function init() {
+    mountToolbar();
+    document.addEventListener('input', onEdit, true);
+    document.addEventListener('change', onEdit, true);
+    document.addEventListener('keydown', e => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); save({ saveAs: e.shiftKey }); }
+    });
+    window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+    if (manifestInFile) restoreDraft();
+  }
+
+  if (/<\/script/i.test(SOURCE)) console.error('[appfile] script source contains a closing script tag and cannot be inlined safely');
+
+  window.AppFile = Object.freeze({
+    version: VERSION,
+    /** Read a saved value (anything JSON can hold). */
+    get(key, fallback) { return Object.prototype.hasOwnProperty.call(data, key) ? JSON.parse(JSON.stringify(data[key])) : fallback; },
+    /** Save a value with the file. */
+    set(key, value) {
+      data[key] = value === undefined ? null : JSON.parse(JSON.stringify(value));
+      if (inBeforesave) setInBeforesave = true; // it's in the copy being serialized; marking dirty would autosave again, forever
+      else markDirty();
+    },
+    /** 'restore': values/data were replaced from a browser draft, so re-read and re-render.
+     *  'beforesave': last chance to AppFile.set() anything kept in variables. */
+    on(event, fn) { if (listeners[event]) listeners[event].push(fn); },
+    /** Tell AppFile something changed that it can't see (e.g. a canvas drawing). */
+    changed: markDirty,
+    save: () => save(),
+    saveAs: () => save({ saveAs: true }),
+    serialize: serializeUnsaved,
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f7f6f3; --card: #fcfcfb; --line: #e1e0d9; --grid: #ecebe5; --ink: #0b0b0b; --ink2: #52514e; --muted: #898781; --soft: #f1f0ec;
+    --accent: #2a78d6; --flag: #b2540f;
+    --c1: #2a78d6; --c2: #eb6834; --c3: #1baf7a; --c4: #eda100; --c5: #e87ba4; --c6: #008300; --c7: #6250d6; --c8: #e34948;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #121212; --card: #1a1a19; --line: #383835; --grid: #2c2c2a; --ink: #f0efec; --ink2: #c3c2b7; --muted: #898781; --soft: #232322;
+      --accent: #3987e5; --flag: #f0a35e;
+      --c1: #3987e5; --c2: #d95926; --c3: #199e70; --c4: #c98500; --c5: #d55181; --c6: #008300; --c7: #9085e9; --c8: #e66767;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1060px; margin: 0 auto; padding: 28px 16px 64px; }
+  h1 { font-size: 26px; margin: 0; letter-spacing: -.01em; }
+  .sub { color: var(--ink2); margin: 4px 0 22px; max-width: 46em; }
+  h2 { font-size: 16px; margin: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .layout { display: grid; gap: 16px; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: start; }
+  @media (max-width: 860px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .help { color: var(--ink2); font-size: 13px; margin: -4px 0 12px; }
+  input, textarea, button { font: inherit; color: inherit; }
+  .in { width: 100%; background: transparent; border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; }
+  .in:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  .bare { border-color: transparent; padding: 3px 6px; margin-left: -7px; }
+  .bare:hover { border-color: var(--line); }
+  .btn { border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  .btn:hover { background: var(--soft); }
+  .btn.small { padding: 3px 9px; font-size: 13px; }
+  .icon { border: 0; background: none; color: var(--muted); cursor: pointer; border-radius: 6px; padding: 3px 6px; font-size: 16px; line-height: 1; }
+  .icon:hover { background: var(--soft); color: var(--ink); }
+
+  /* view switch */
+  .switch { display: inline-flex; background: var(--soft); border-radius: 9px; padding: 3px; gap: 2px; }
+  .switch button { border: 0; background: none; border-radius: 7px; padding: 4px 12px; cursor: pointer; font-size: 13px; color: var(--ink2); max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .switch button[aria-pressed="true"] { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+
+  /* ranking chart */
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink2); margin: 0 0 14px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; display: inline-block; }
+  .rank { position: relative; }
+  .rrow { position: absolute; left: 0; right: 0; height: 52px; display: grid; grid-template-columns: minmax(90px, 170px) minmax(0, 1fr); gap: 12px; align-items: center; transition: transform .45s cubic-bezier(.3,.7,.2,1); }
+  .rname { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rname small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
+  .track { position: relative; height: 20px; border-left: 1px solid var(--line); margin-right: 92px; }
+  .bar { height: 20px; display: flex; gap: 2px; transition: width .45s cubic-bezier(.3,.7,.2,1); min-width: 0; }
+  .seg { height: 100%; min-width: 0; transition: flex-grow .45s cubic-bezier(.3,.7,.2,1); cursor: default; }
+  .seg:last-child { border-radius: 0 4px 4px 0; }
+  .seg:hover { filter: brightness(1.1) saturate(1.1); }
+  .score { position: absolute; top: 50%; transform: translateY(-50%); margin-left: 8px; transition: left .45s cubic-bezier(.3,.7,.2,1); font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ink2); white-space: nowrap; }
+  .top-tag { font-size: 11px; font-weight: 600; color: var(--ink); background: var(--soft); border: 1px solid var(--line); border-radius: 99px; padding: 1px 7px; margin-left: 6px; }
+  .axis { display: grid; grid-template-columns: minmax(90px, 170px) minmax(0, 1fr); gap: 12px; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .axis div { margin-right: 92px; display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+  @media (max-width: 560px) {
+    .rrow { height: 60px; grid-template-columns: minmax(0, 1fr); gap: 4px; align-content: center; }
+    .rname small { display: inline; margin-left: 6px; }
+    .axis { grid-template-columns: minmax(0, 1fr); }
+    .axis > span { display: none; }
+    .people { grid-template-columns: minmax(0, 1fr) 62px 62px 22px; gap: 6px; }
+  }
+  .insights { margin-top: 16px; display: grid; gap: 8px; }
+  .insight { background: var(--soft); border-radius: 9px; padding: 9px 12px; font-size: 14px; display: flex; gap: 10px; align-items: baseline; }
+  .insight b { font-weight: 600; }
+  .insight .ic { flex: none; width: 18px; text-align: center; color: var(--ink2); }
+  .tip { position: fixed; pointer-events: none; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.14); z-index: 5; max-width: 240px; }
+  .tip .m { color: var(--ink2); }
+
+  /* weights */
+  .people { display: grid; grid-template-columns: minmax(0, 1fr) 76px 76px 26px; gap: 6px 10px; align-items: center; }
+  .people .ph { font-size: 12px; color: var(--muted); }
+  .people .ph input { font-weight: 600; color: var(--ink); text-align: center; }
+  .crit { display: contents; }
+  .cname { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .cname .in { min-width: 0; }
+  .wt { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1px; height: 26px; align-items: end; cursor: pointer; border-radius: 4px; padding: 0 2px; touch-action: none; }
+  .wt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .wt i { display: block; background: var(--grid); border-radius: 2px 2px 0 0; }
+  .wt i.on { background: var(--ink2); }
+  .wt i:nth-child(1) { height: 3px; } .wt i:nth-child(2) { height: 7px; } .wt i:nth-child(3) { height: 11px; }
+  .wt i:nth-child(4) { height: 15px; } .wt i:nth-child(5) { height: 19px; } .wt i:nth-child(6) { height: 23px; }
+  .flag { grid-column: 1 / -1; font-size: 12px; color: var(--flag); margin: -4px 0 4px 22px; }
+  .wlegend { font-size: 12px; color: var(--muted); margin-top: 12px; }
+
+  /* places */
+  .places { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); margin-top: 12px; }
+  .place { display: flex; flex-direction: column; gap: 10px; }
+  .place .top { display: flex; align-items: flex-start; gap: 6px; }
+  .place .pname { font-weight: 650; font-size: 16px; }
+  .meta2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .lab { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .rent { position: relative; } .rent .in { padding-left: 20px; } .rent span { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 13px; }
+  .linkrow { display: flex; gap: 6px; align-items: center; }
+  .linkrow a { font-size: 13px; color: var(--accent); white-space: nowrap; text-decoration: none; }
+  .linkrow a[hidden] { display: none; }
+  textarea.in { resize: vertical; min-height: 54px; }
+  .scores { display: grid; gap: 6px; border-top: 1px solid var(--grid); padding-top: 10px; }
+  .srow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: 13px; }
+  .srow .cn { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--ink2); }
+  .srow .cn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pips { display: flex; gap: 3px; }
+  .pips button { width: 24px; height: 22px; border: 1px solid var(--line); background: var(--card); border-radius: 5px; cursor: pointer; font-size: 11px; color: var(--muted); padding: 0; }
+  .pips button.on { background: var(--ink2); border-color: var(--ink2); color: var(--card); }
+  .auto { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .addplace { border: 1px dashed var(--line); background: none; border-radius: 12px; color: var(--ink2); cursor: pointer; min-height: 120px; font-size: 15px; }
+  .addplace:hover { border-color: var(--muted); color: var(--ink); }
+  .table-toggle { margin-top: 12px; }
+  details summary { cursor: pointer; font-size: 13px; color: var(--ink2); }
+  .dt { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .dt th, .dt td { padding: 5px 6px; border-bottom: 1px solid var(--grid); text-align: right; }
+  .dt th:first-child, .dt td:first-child { text-align: left; }
+  .dt th { font-weight: 500; color: var(--muted); }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Apartment Hunt</h1>
+  <p class="sub">Rate each place, then say how much each thing matters to each of you. The ranking updates as you go, and shows where you two disagree.</p>
+
+  <div class="layout">
+    <section class="card">
+      <div class="head">
+        <h2>Ranking</h2>
+        <div class="switch" id="view" role="group" aria-label="Whose priorities" data-nosave></div>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div class="rank" id="rank" data-nosave></div>
+      <div class="axis"><span></span><div><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div></div>
+      <div class="insights" id="insights" aria-live="polite"></div>
+      <details class="table-toggle"><summary>Show the numbers</summary><div class="scroll" id="table"></div></details>
+    </section>
+
+    <section class="card">
+      <div class="head"><h2>What matters</h2><button class="btn small" id="addCrit">+ Add</button></div>
+      <p class="help">Click a meter to set how much each of you cares, from 0 (not at all) to 5 (a lot).</p>
+      <div class="people">
+        <span class="ph">Criterion</span>
+        <span class="ph"><input class="in bare" id="personA" value="Alex" aria-label="First person's name"></span>
+        <span class="ph"><input class="in bare" id="personB" value="Sam" aria-label="Second person's name"></span>
+        <span></span>
+      </div>
+      <div class="people" id="crits" data-nosave></div>
+      <p class="wlegend">Rent is scored automatically: the cheapest place gets 5, the priciest gets 1.</p>
+    </section>
+  </div>
+
+  <section style="margin-top:24px">
+    <div class="head" style="margin-bottom:0"><h2>The places</h2></div>
+    <div class="places" id="places" data-nosave></div>
+  </section>
+</main>
+<div class="tip" id="tip" hidden></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Math.random().toString(36).slice(2, 9);
+  const MAX_CRITS = 8;
+
+  const SAMPLE = {
+    criteria: [
+      { id: 'rent', name: 'Rent', auto: 'rent', slot: 1 },
+      { id: 'commute', name: 'Commute', slot: 2 },
+      { id: 'light', name: 'Natural light', slot: 3 },
+      { id: 'space', name: 'Space', slot: 4 },
+      { id: 'hood', name: 'Neighborhood', slot: 5 },
+      { id: 'laundry', name: 'In-unit laundry', slot: 6 },
+    ],
+    weights: {
+      a: { rent: 4, commute: 5, light: 2, space: 3, hood: 3, laundry: 1 },
+      b: { rent: 3, commute: 2, light: 5, space: 4, hood: 3, laundry: 4 },
+    },
+    places: [
+      { id: 'elm', name: '418 Elm St, 2BR', link: '', rent: 2450, notes: 'Ten-minute walk to the train. Kitchen is small.', scores: { commute: 5, light: 2, space: 3, hood: 4, laundry: 1 } },
+      { id: 'harbor', name: 'Harbor Lofts #406', link: '', rent: 2890, notes: 'Huge windows, washer/dryer. Bus to work, 35 min.', scores: { commute: 2, light: 5, space: 4, hood: 3, laundry: 5 } },
+      { id: 'maple', name: 'Maple Court garden unit', link: '', rent: 2200, notes: 'Cheapest, has a yard. Basement-ish, a bit dark.', scores: { commute: 3, light: 1, space: 4, hood: 5, laundry: 3 } },
+      { id: 'ridge', name: 'Ridgeview Apts 12C', link: '', rent: 2650, notes: 'Gym and doorman. Feels a little generic.', scores: { commute: 4, light: 3, space: 3, hood: 2, laundry: 5 } },
+    ],
+  };
+
+  let hunt = AppFile.get('hunt', SAMPLE);
+  let view = 'both';
+  const save = () => AppFile.set('hunt', hunt);
+  const color = c => `var(--c${c.slot})`;
+  const person = k => ($(k === 'a' ? 'personA' : 'personB').value.trim() || (k === 'a' ? 'Person 1' : 'Person 2'));
+
+  // ---------- scoring ----------
+  function rentScore(p) {
+    const rents = hunt.places.map(x => +x.rent).filter(r => r > 0);
+    if (!(+p.rent > 0) || rents.length < 2) return 3;
+    const lo = Math.min(...rents), hi = Math.max(...rents);
+    return hi === lo ? 3 : 1 + 4 * (hi - p.rent) / (hi - lo);
+  }
+  const scoreOf = (p, c) => c.auto === 'rent' ? rentScore(p) : (p.scores[c.id] || 0);
+
+  function weightsFor(v) {
+    const out = {};
+    for (const c of hunt.criteria) {
+      const a = hunt.weights.a[c.id] ?? 0, b = hunt.weights.b[c.id] ?? 0;
+      out[c.id] = v === 'a' ? a : v === 'b' ? b : (a + b) / 2;
+    }
+    return out;
+  }
+
+  // Each place's score out of 100, split into what each criterion contributed.
+  function rank(w) {
+    const total = hunt.criteria.reduce((n, c) => n + w[c.id] * 5, 0);
+    return hunt.places.map(p => {
+      const parts = hunt.criteria.map(c => ({ c, s: scoreOf(p, c), w: w[c.id], pts: total ? 100 * w[c.id] * scoreOf(p, c) / total : 0 }));
+      return { p, parts, score: parts.reduce((n, x) => n + x.pts, 0) };
+    }).sort((x, y) => y.score - x.score || x.p.name.localeCompare(y.p.name));
+  }
+
+  // The smallest single-weight change that would put the runner-up on top.
+  function whatWouldItTake(w, ranked) {
+    if (ranked.length < 2) return null;
+    const leader = ranked[0].p, runner = ranked[1].p;
+    let best = null;
+    for (const c of hunt.criteria) {
+      for (let v = 0; v <= 5; v++) {
+        if (v === w[c.id]) continue;
+        const r = rank({ ...w, [c.id]: v });
+        if (r[0].p === runner && r[0].score > r[1].score + 0.05) {
+          const d = Math.abs(v - w[c.id]);
+          if (!best || d < best.d) best = { c, v, d, from: w[c.id] };
+        }
+      }
+    }
+    return { leader, runner, best };
+  }
+
+  // ---------- ranking chart (rows are kept between renders so they can slide) ----------
+  const rows = new Map();
+  const narrow = matchMedia('(max-width: 560px)');
+  let ROW_H = narrow.matches ? 60 : 52;
+  narrow.addEventListener('change', () => { ROW_H = narrow.matches ? 60 : 52; renderRank(); });
+  function renderRank() {
+    const w = weightsFor(view);
+    const ranked = rank(w);
+    const box = $('rank');
+    if (!rows.size) box.innerHTML = ''; // drop the last render saved in the file
+    for (const id of [...rows.keys()]) if (!hunt.places.some(p => p.id === id)) { rows.get(id).remove(); rows.delete(id); }
+    // Rows sit in the DOM in the places' order and move by transform, so they can slide when the ranking changes.
+    for (const p of hunt.places) {
+      if (rows.has(p.id)) continue;
+      const row = document.createElement('div');
+      row.className = 'rrow';
+      row.innerHTML = '<div class="rname"></div><div class="track"><div class="bar"></div><span class="score"></span></div>';
+      row.style.transform = `translateY(${ranked.findIndex(r => r.p === p) * ROW_H}px)`;
+      box.append(row);
+      rows.set(p.id, row);
+    }
+    ranked.forEach((r, i) => {
+      const row = rows.get(r.p.id);
+      row.querySelector('.rname').innerHTML = `${esc(r.p.name || 'Untitled')}<small>${+r.p.rent > 0 ? '$' + Number(r.p.rent).toLocaleString() + '/mo' : 'no rent yet'}</small>`;
+      const bar = row.querySelector('.bar');
+      bar.style.width = r.score + '%';
+      row.querySelector('.score').style.left = r.score + '%';
+      const live = r.parts.filter(x => x.pts > 0);
+      if (bar.children.length !== live.length || [...bar.children].some((s, j) => s.dataset.c !== live[j].c.id)) {
+        bar.innerHTML = live.map(x => `<div class="seg" data-c="${esc(x.c.id)}"></div>`).join('');
+      }
+      [...bar.children].forEach((s, j) => {
+        const x = live[j];
+        s.style.flexGrow = x.pts; s.style.background = color(x.c);
+        s.dataset.tip = JSON.stringify({ c: x.c.name, s: Math.round(x.s * 10) / 10, w: Math.round(x.w * 10) / 10, pts: x.pts, place: r.p.name });
+      });
+      row.querySelector('.score').innerHTML = `${Math.round(r.score)}${i === 0 && r.score > 0 ? '<span class="top-tag">Top pick</span>' : ''}`;
+      row.style.transform = `translateY(${i * ROW_H}px)`;
+      row.setAttribute('aria-label', `${i + 1}. ${r.p.name}, ${Math.round(r.score)} points`);
+    });
+    box.style.height = ranked.length * ROW_H + 'px';
+    $('legend').innerHTML = hunt.criteria.map(c => `<span><i class="sw" style="background:${color(c)}"></i>${esc(c.name)}</span>`).join('');
+    renderInsights(w, ranked);
+    renderTable(w, ranked);
+  }
+
+  function renderInsights(w, ranked) {
+    const out = [];
+    if (!ranked.length) { $('insights').innerHTML = ''; return; }
+    const pickA = rank(weightsFor('a'))[0]?.p, pickB = rank(weightsFor('b'))[0]?.p;
+    if (pickA && pickB) {
+      out.push(pickA === pickB
+        ? ['✓', `You agree: <b>${esc(pickA.name)}</b> comes out on top for both ${esc(person('a'))} and ${esc(person('b'))}.`]
+        : ['⇄', `${esc(person('a'))}'s priorities pick <b>${esc(pickA.name)}</b>; ${esc(person('b'))}'s pick <b>${esc(pickB.name)}</b>.`]);
+    }
+    const gaps = hunt.criteria.map(c => ({ c, d: (hunt.weights.a[c.id] ?? 0) - (hunt.weights.b[c.id] ?? 0) })).filter(x => Math.abs(x.d) >= 2)
+      .sort((x, y) => Math.abs(y.d) - Math.abs(x.d));
+    if (gaps.length) {
+      const g = gaps[0];
+      out.push(['≠', `Biggest difference: <b>${esc(g.c.name)}</b> matters more to ${esc(person(g.d > 0 ? 'a' : 'b'))} (${hunt.weights[g.d > 0 ? 'a' : 'b'][g.c.id]} vs ${hunt.weights[g.d > 0 ? 'b' : 'a'][g.c.id]}).`]);
+    }
+    const t = whatWouldItTake(w, ranked);
+    if (t) {
+      const lead = ranked[0].score - ranked[1].score;
+      const whose = view === 'both' ? 'to you both' : `to ${esc(person(view))}`;
+      if (t.best) {
+        const fmt = n => Math.round(n * 10) / 10;
+        const more = t.best.v > t.best.from;
+        out.push(['↑', `${lead < 3 ? 'Close race. ' : ''}<b>${esc(t.runner.name)}</b> would take the lead if ${esc(t.best.c.name.toLowerCase())} mattered ${more ? 'more' : 'less'} ${whose} (${fmt(t.best.v)} instead of ${fmt(t.best.from)}).`]);
+      } else {
+        out.push(['■', `<b>${esc(t.leader.name)}</b> stays on top however you change any one priority.`]);
+      }
+    }
+    $('insights').innerHTML = out.map(([ic, h]) => `<div class="insight"><span class="ic" aria-hidden="true">${ic}</span><span>${h}</span></div>`).join('');
+  }
+
+  function renderTable(w, ranked) {
+    $('table').innerHTML = `<table class="dt"><thead><tr><th>Place</th>${hunt.criteria.map(c => `<th>${esc(c.name)}<br><span style="font-weight:400">weight ${Math.round(w[c.id] * 10) / 10}</span></th>`).join('')}<th>Score</th></tr></thead>
+      <tbody>${ranked.map(r => `<tr><td>${esc(r.p.name)}</td>${r.parts.map(x => `<td>${Math.round(x.s * 10) / 10}</td>`).join('')}<td><b>${Math.round(r.score)}</b></td></tr>`).join('')}</tbody></table>`;
+  }
+
+  // tooltip for bar segments
+  const tip = $('tip');
+  $('rank').addEventListener('pointermove', e => {
+    const s = e.target.closest('.seg');
+    if (!s) { tip.hidden = true; return; }
+    const d = JSON.parse(s.dataset.tip);
+    tip.innerHTML = `<b>${esc(d.c)}</b> · ${esc(d.place)}<br><span class="m">scored ${d.s} of 5, weight ${d.w}</span><br>adds <b>${Math.round(d.pts)}</b> points`;
+    tip.hidden = false;
+    const x = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8);
+    tip.style.left = x + 'px'; tip.style.top = (e.clientY + 16) + 'px';
+  });
+  $('rank').addEventListener('pointerleave', () => { tip.hidden = true; });
+
+  // ---------- view switch ----------
+  function renderView() {
+    $('view').innerHTML = [['a', person('a')], ['b', person('b')], ['both', 'Together']]
+      .map(([k, n]) => `<button type="button" data-v="${k}" aria-pressed="${k === view}">${esc(n)}</button>`).join('');
+  }
+  $('view').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { view = b.dataset.v; renderView(); renderRank(); } });
+
+  // ---------- weights editor ----------
+  function meter(k, c) {
+    const v = hunt.weights[k][c.id] ?? 0;
+    return `<div class="wt" role="slider" tabindex="0" aria-label="How much ${esc(c.name)} matters to ${esc(person(k))}" aria-valuemin="0" aria-valuemax="5" aria-valuenow="${v}" data-k="${k}" data-c="${esc(c.id)}" title="${v} of 5">
+      ${[0, 1, 2, 3, 4, 5].map(i => `<i class="${i >= 1 && i <= v ? 'on' : ''}"></i>`).join('')}</div>`;
+  }
+  function renderCrits() {
+    $('crits').innerHTML = hunt.criteria.map(c => {
+      const a = hunt.weights.a[c.id] ?? 0, b = hunt.weights.b[c.id] ?? 0;
+      return `<div class="crit" data-c="${esc(c.id)}">
+        <div class="cname"><i class="sw" style="background:${color(c)}"></i><input class="in bare" data-name aria-label="Criterion name"${c.auto ? ' readonly title="Scored from each place\'s rent"' : ''}></div>
+        ${meter('a', c)}${meter('b', c)}
+        ${c.auto ? '<span></span>' : `<button class="icon" data-del-crit title="Remove ${esc(c.name)}" aria-label="Remove ${esc(c.name)}">×</button>`}
+        ${Math.abs(a - b) >= 3 ? `<div class="flag">You two see this one very differently.</div>` : ''}
+      </div>`;
+    }).join('');
+    $('crits').querySelectorAll('.crit').forEach((el, i) => { el.querySelector('[data-name]').value = hunt.criteria[i].name; });
+    $('addCrit').disabled = hunt.criteria.length >= MAX_CRITS;
+  }
+  function setWeight(k, cid, v) {
+    v = Math.max(0, Math.min(5, v));
+    if (hunt.weights[k][cid] === v) return;
+    hunt.weights[k][cid] = v;
+    save();
+    const focused = document.activeElement?.closest?.('.wt') ? { k, cid } : null;
+    renderCrits(); renderRank();
+    if (focused) $('crits').querySelector(`.wt[data-k="${k}"][data-c="${CSS.escape(cid)}"]`)?.focus();
+  }
+  function weightFromPointer(e, el) {
+    const r = el.getBoundingClientRect();
+    return Math.max(0, Math.min(5, Math.floor((e.clientX - r.left) / r.width * 6)));
+  }
+  $('crits').addEventListener('pointerdown', e => {
+    const el = e.target.closest('.wt'); if (!el) return;
+    e.preventDefault(); el.focus();
+    const { k, c } = el.dataset;
+    setWeight(k, c, weightFromPointer(e, el));
+    const move = ev => setWeight(k, c, weightFromPointer(ev, $('crits').querySelector(`.wt[data-k="${k}"][data-c="${CSS.escape(c)}"]`)));
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
+    addEventListener('pointermove', move); addEventListener('pointerup', up);
+  });
+  $('crits').addEventListener('keydown', e => {
+    const el = e.target.closest('.wt'); if (!el) return;
+    const d = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+    if (d) { e.preventDefault(); setWeight(el.dataset.k, el.dataset.c, (+el.getAttribute('aria-valuenow')) + d); }
+  });
+  $('crits').addEventListener('input', e => {
+    if (!e.target.matches('[data-name]')) return;
+    const c = hunt.criteria.find(x => x.id === e.target.closest('.crit').dataset.c);
+    c.name = e.target.value; save(); renderRank(); renderPlaces({ keepFocus: true });
+  });
+  $('crits').addEventListener('click', e => {
+    if (!e.target.closest('[data-del-crit]')) return;
+    const id = e.target.closest('.crit').dataset.c;
+    hunt.criteria = hunt.criteria.filter(c => c.id !== id);
+    delete hunt.weights.a[id]; delete hunt.weights.b[id];
+    hunt.places.forEach(p => delete p.scores[id]);
+    save(); renderAll();
+  });
+  $('addCrit').addEventListener('click', () => {
+    if (hunt.criteria.length >= MAX_CRITS) return;
+    const used = new Set(hunt.criteria.map(c => c.slot));
+    const slot = [1, 2, 3, 4, 5, 6, 7, 8].find(s => !used.has(s));
+    const c = { id: uid(), name: 'New criterion', slot };
+    hunt.criteria.push(c);
+    hunt.weights.a[c.id] = 3; hunt.weights.b[c.id] = 3;
+    save(); renderAll();
+    const inp = $('crits').querySelector(`.crit[data-c="${c.id}"] [data-name]`);
+    inp.focus(); inp.select();
+  });
+
+  // ---------- places ----------
+  function placeHTML(p) {
+    return `<article class="card place" data-p="${esc(p.id)}">
+      <div class="top"><input class="in bare pname" data-f="name" placeholder="Name or address" aria-label="Place name">
+        <button class="icon" data-del-place title="Remove this place" aria-label="Remove this place">×</button></div>
+      <div class="meta2">
+        <div><span class="lab">Rent per month</span><div class="rent"><span>$</span><input class="in" data-f="rent" type="number" min="0" step="25" aria-label="Rent"></div></div>
+        <div><span class="lab">Listing</span><div class="linkrow"><input class="in" data-f="link" type="url" placeholder="Paste a link" aria-label="Listing link"><a data-open target="_blank" rel="noopener" href="${esc(p.link)}"${/^https?:\/\//i.test(p.link) ? '' : ' hidden'}>Open ↗</a></div></div>
+      </div>
+      <textarea class="in" data-f="notes" placeholder="Notes from the viewing" aria-label="Notes"></textarea>
+      <div class="scores">${hunt.criteria.map(c => `<div class="srow" data-c="${esc(c.id)}"><span class="cn"><i class="sw" style="background:${color(c)}"></i><span>${esc(c.name)}</span></span>
+        ${c.auto ? `<span class="auto" data-auto>${Math.round(rentScore(p) * 10) / 10} of 5 (auto)</span>`
+          : `<div class="pips" role="group" aria-label="${esc(c.name)} score">${[1, 2, 3, 4, 5].map(n => `<button type="button" data-n="${n}" class="${(p.scores[c.id] || 0) >= n ? 'on' : ''}" aria-pressed="${p.scores[c.id] === n}">${n}</button>`).join('')}</div>`}
+      </div>`).join('')}</div>
+    </article>`;
+  }
+  function renderPlaces({ keepFocus } = {}) {
+    if (keepFocus) { // only refresh criterion labels, so typing elsewhere keeps focus
+      $('places').querySelectorAll('.srow').forEach(r => { const c = hunt.criteria.find(x => x.id === r.dataset.c); if (c) r.querySelector('.cn span').textContent = c.name; });
+      return;
+    }
+    $('places').innerHTML = hunt.places.map(placeHTML).join('') + '<button class="addplace" id="addPlace">+ Add a place</button>';
+    // Values are set as properties, so the generated (unsaved) HTML is the same however it was edited.
+    $('places').querySelectorAll('.place').forEach((card, i) => {
+      for (const f of ['name', 'rent', 'link', 'notes']) card.querySelector(`[data-f="${f}"]`).value = hunt.places[i][f];
+    });
+  }
+  const placeOf = el => hunt.places.find(p => p.id === el.closest('.place')?.dataset.p);
+  $('places').addEventListener('input', e => {
+    const p = placeOf(e.target), f = e.target.dataset.f; if (!p || !f) return;
+    p[f] = f === 'rent' ? (e.target.value === '' ? '' : +e.target.value) : e.target.value;
+    if (f === 'link') { const a = e.target.parentNode.querySelector('[data-open]'); a.href = p.link; a.hidden = !/^https?:\/\//i.test(p.link); }
+    if (f === 'rent') $('places').querySelectorAll('.place').forEach(card => {
+      const q = hunt.places.find(x => x.id === card.dataset.p); const el = card.querySelector('[data-auto]');
+      if (el) el.textContent = `${Math.round(rentScore(q) * 10) / 10} of 5 (auto)`;
+    });
+    save(); renderRank();
+  });
+  $('places').addEventListener('click', e => {
+    if (e.target.id === 'addPlace') {
+      const p = { id: uid(), name: '', link: '', rent: '', notes: '', scores: {} };
+      hunt.places.push(p); save(); renderPlaces(); renderRank();
+      $('places').querySelector(`.place[data-p="${p.id}"] [data-f="name"]`).focus();
+      return;
+    }
+    const p = placeOf(e.target); if (!p) return;
+    if (e.target.closest('[data-del-place]')) {
+      const btn = e.target.closest('[data-del-place]');
+      if (!btn.dataset.armed) { // two clicks, so a stray tap doesn't lose a place
+        btn.dataset.armed = '1'; btn.textContent = 'Remove?'; btn.style.fontSize = '13px';
+        setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = '×'; btn.style.fontSize = ''; } }, 3000);
+        return;
+      }
+      hunt.places = hunt.places.filter(x => x !== p); save(); renderPlaces(); renderRank();
+      return;
+    }
+    const pip = e.target.closest('.pips button');
+    if (pip) {
+      const cid = pip.closest('.srow').dataset.c, n = +pip.dataset.n;
+      p.scores[cid] = n; save();
+      pip.parentNode.querySelectorAll('button').forEach(b => { b.classList.toggle('on', +b.dataset.n <= n); b.setAttribute('aria-pressed', String(+b.dataset.n === n)); });
+      renderRank();
+    }
+  });
+
+  // names live in plain saved inputs; refresh the labels that use them
+  ['personA', 'personB'].forEach(id => $(id).addEventListener('input', () => { renderView(); renderCrits(); renderRank(); }));
+
+  function renderAll() { renderView(); renderCrits(); renderPlaces(); renderRank(); }
+
+  function start() {
+    hunt = AppFile.get('hunt', SAMPLE);
+    rows.clear();
+    $('rank').innerHTML = '';
+    tip.hidden = true;
+    renderAll();
+  }
+  AppFile.on('restore', start);
+  start();
+})();
+</script>
+</body>
+</html>

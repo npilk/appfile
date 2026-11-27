@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Appfiles</title>
+<meta name="description" content="An appfile is a saveable, shareable, interactive HTML file, meant to be opened from your computer instead of hosted online.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 712 712'%3E%3Cstyle%3Eg%7Bstroke:%23111%7D@media (prefers-color-scheme:dark)%7Bg%7Bstroke:%23eee%7D%7D%3C/style%3E%3Cg fill='none' stroke-width='80'%3E%3Crect x='40' y='40' width='632' height='632' rx='50'/%3E%3Cpath d='M66 63l281 589M647 63L366 652M356 80v593'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+  :root { --bg: #fff; --fg: #111; --link: #00e; --visited: #551a8b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151515; --fg: #eee; --link: #8ab4f8; --visited: #c9a6f5; }
+  }
+
+  body {
+    max-width: 38em;
+    margin: 0 auto;
+    padding: 3em 1.25em 5em;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: clamp(1.25rem, 1.1rem + .6vw, 1.5rem);
+    line-height: 1.5;
+    text-wrap: pretty;
+  }
+  a { color: var(--link); }
+  a:visited { color: var(--visited); }
+  h1, h2 { text-wrap: balance; }
+  h1 { margin: 0 0 .5em; font-size: 2.5em; line-height: 1.1; }
+  h2 { margin: 2.25em 0 .5em; font-size: 1.25em; line-height: 1.2; }
+  ul { margin: 1em 0; padding-left: 1.4em; }
+  li { margin: .4em 0; }
+  code { font-size: .9em; font-style:normal; }
+  .aside { font-size: 90%; font-style:italic; }
+</style>
+</head>
+<body>
+
+  <h1>Appfiles</h1>
+
+  <p>An <strong>appfile</strong> is my name for a saveable, shareable, interactive HTML file, meant to be opened from your computer instead of hosted online.</p>
+
+  <ul>
+    <li>AI is making it easy for anyone to create beautiful, interactive HTML pages.</li>
+    <li>In theory, these could replace and improve on spreadsheets, presentations, and other&nbsp;documents.</li>
+    <li>But without web hosting and a database, there’s no simple way to make them editable, save your changes, and share with others.</li>
+    <li><a href="appfile.js"><code>appfile.js</code></a> is a simple script that makes HTML files saveable. Ask an AI agent to add it to your file, or just point them to this website. There’s also a <a href="LLM-GUIDE.md">guide for AI agents</a>.</li>
+  </ul>
+
+  <h2>Example appfiles</h2>
+  <ul>
+    <li><a href="examples/Espresso%20Log.html" target="_blank">Espresso Log</a> (<a href="examples/Espresso%20Log.html" download>download</a>): track your coffee experiments over time</li>
+    <li><a href="examples/Invoice.html" target="_blank">Invoice</a> (<a href="examples/Invoice.html" download>download</a>): a base template to edit, print, or export</li>
+    <li><a href="examples/Project%20Questionnaire.html" target="_blank">Project Questionnaire</a> (<a href="examples/Project%20Questionnaire.html" download>download</a>): a form for clients to complete and return</li>
+    <li><a href="examples/Apartment%20Hunt.html" target="_blank">Apartment Hunt</a> (<a href="examples/Apartment%20Hunt.html" download>download</a>): a scoring system to balance two people's preferences</li>
+  </ul>
+
+  <h2>Features</h2>
+  <ul>
+    <li>Edit and save your changes locally</li>
+    <li>Easily send to others, like you would with any other file</li>
+    <li>Files open in any browser - no app needed</li>
+    <li>Allows much richer and more intuitive design than a spreadsheet or document</li>
+    <li>No lock-in to a single AI system</li>
+  </ul>
+
+  <h2>Downsides</h2>
+  <ul>
+    <li>No ‘multi-player’ / live collaboration on a single shared file (like Google Docs)</li>
+    <li>No built-in AI capabilities (like you’d get with Claude Artifacts) or anything else that needs a server</li>
+    <li>The first time you save an appfile after opening it, you have to pick where to save it</li>
+    <li>Works best in Chrome; functionality is limited in Firefox, Safari, and other browsers</li>
+  </ul>
+
+  <p class="aside" style="margin-top: 2.8em; ">Anthropic recently added a feature where you can <a href="https://claude.com/resources/articles/install-as-app" target="_blank">save Claude Artifacts as apps</a>. This is handy for an individual, but doesn’t really help you share your work with others.</p>
+
+  <p class="aside">Ultimately, I think they should instead define and start using the <code>.claude</code> file format. This would be similar to HTML but open in the Claude app. Users could edit these files, ask AI to edit them, and perhaps get access to AI capabilities within the file, then save and share with others, or turn them into an Artifact to host, etc. OpenAI could do the same thing with <code>.chat</code> or <code>.codex</code>.</p>
+
+  <p class="aside">In the meantime, you can use <a href="appfile.js"><code>appfile.js</code></a>! Or just ask your AI to implement something similar in your artifacts.</p>
+
+  <h2>Related reading and similar thinking</h2>
+  <ul>
+    <li><a href="https://stephango.com/file-over-app" target="_blank">File over app</a></li>
+    <li><a href="https://ftrain.com/aboard-the-web-is-more-than-enough" target="_blank">The Web Is More Than Enough</a></li>
+    <li><a href="https://mmm.page" target="_blank">mmm.page</a></li>
+    <li><a href="https://tools.simonwillison.net" target="_blank">Simon Willison’s tools</a></li>
+    <li><a href="https://bento.page" target="_blank">bento.page</a></li>
+  </ul>
+
+</body>
+</html>
