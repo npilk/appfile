@@ -724,6 +724,10 @@
     .paper { box-shadow: none; padding: 0; border-radius: 0; }
     .f { border-color: transparent !important; background: none !important; }
     .f::placeholder { color: transparent; }
+    /* Number inputs' spinner arrows (Chrome/Safari draw them as pseudo-elements, Firefox via appearance). */
+    input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
+    input[type="number"]::-webkit-inner-spin-button,
+    input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
     tr.blank { display: none; }
   }
 </style>
