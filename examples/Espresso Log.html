@@ -694,7 +694,10 @@
   .best .recipe { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
   .chart-head h2 { margin: 0; }
-  .chart-head select { width: auto; max-width: 100%; padding: 4px 8px; font-size: 13px; }
+  .scope { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; background: var(--soft); border: 1px solid var(--line); border-radius: 12px; }
+  .scope label { margin: 0; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .scope select { flex: 1 1 200px; width: auto; min-width: 0; font-weight: 600; border-color: var(--accent); }
+  h2 .in { font-weight: 400; color: var(--muted); }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 0 0 6px; }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
   .legend span[hidden] { display: none; }
@@ -737,7 +740,7 @@
         <div class="fields two">
           <div class="wide"><label for="beans">Coffee</label><input id="beans" value="Colombia Huila, washed"></div>
           <div><label for="roaster">Roaster</label><input id="roaster" value="Field Day Roasters"></div>
-          <div><label for="roastDate">Roasted on</label><input id="roastDate" type="date" value="2026-11-01"></div>
+          <div><label for="roastDate">Roasted on</label><input id="roastDate" type="date"></div>
         </div>
       </section>
 
@@ -765,12 +768,12 @@
     </div>
 
     <div class="stack">
+      <div class="scope"><label for="bagFilter">Showing shots of</label><select id="bagFilter" data-nosave></select></div>
       <section class="tiles" id="tiles"></section>
       <section class="card" id="bestCard"></section>
       <section class="card">
         <div class="chart-head">
           <h2>Time vs. ratio</h2>
-          <select id="bagFilter" data-nosave aria-label="Which beans to show"></select>
         </div>
         <div class="legend" id="legend"></div>
         <div class="chart-wrap"><div id="chart" role="img" aria-label="Scatter plot of shot time against brew ratio, colored by taste"></div><div class="tip" id="tip" hidden></div></div>
@@ -779,7 +782,7 @@
   </div>
 
   <section class="card" style="margin-top:16px">
-    <h2>History</h2>
+    <h2>History <span class="in" id="historyScope"></span></h2>
     <div class="table-wrap"><table>
       <thead><tr><th>When</th><th>Recipe</th><th>Ratio</th><th>Time</th><th>Grind</th><th>Taste</th><th>Rating</th><th>Notes</th><th></th></tr></thead>
       <tbody id="history"></tbody>
@@ -936,6 +939,7 @@
 
   function renderHistory(shots) {
     const all = $('bagFilter').value === '*';
+    $('historyScope').textContent = all ? '· all beans' : `· ${$('bagFilter').value}`;
     $('history').innerHTML = shots.length ? shots.slice().reverse().map(s => `
       <tr>
         <td class="when">${whenFmt.format(new Date(s.at))}<br>${timeFmt.format(new Date(s.at))}</td>
@@ -949,7 +953,8 @@
         <td class="acts"><button class="btn small" data-reuse="${esc(s.id)}" title="Copy this recipe into the form">Reuse</button>
           <button class="btn small danger" data-del="${esc(s.id)}">Delete</button></td>
       </tr>`).join('') : `<tr><td colspan="9" class="empty">No shots yet.</td></tr>`;
-    $('count').textContent = `${log.shots.length} shot${log.shots.length === 1 ? '' : 's'} saved in this file`;
+    const total = `${log.shots.length} shot${log.shots.length === 1 ? '' : 's'} saved in this file`;
+    $('count').textContent = all || shots.length === log.shots.length ? total : `Showing ${shots.length} of ${total}`;
   }
 
   // ---------- chart ----------
@@ -1060,6 +1065,9 @@
     hideTip();
     $('clearAll').textContent = 'Clear all shots';
   }
+  // A new file has no roast date yet, so start the picker at today. Not announced as a change:
+  // opening the file shouldn't mark it edited, and a save still captures whatever the picker shows.
+  if (!$('roastDate').value) $('roastDate').value = localISO(new Date()).slice(0, 10);
   AppFile.on('restore', start);
   start();
 })();
