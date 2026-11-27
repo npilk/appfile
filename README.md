@@ -4,7 +4,7 @@
 
 Live site: https://npilk.github.io/appfile/
 
-An **appfile** is my name for a saveable, shareable, interactive HTML file, meant to be opened from your computer instead of hosted online.
+An **appfile** is my name for a **saveable, shareable, interactive HTML file**, meant to be opened from your computer instead of hosted online.
 
 - AI is making it easy for anyone to create beautiful, interactive HTML pages.
 - In theory, these could replace and improve on spreadsheets, presentations, and other documents.
