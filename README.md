@@ -33,11 +33,9 @@ An **appfile** is my name for a **saveable, shareable, interactive HTML file**, 
 - The first time you save an appfile after opening it, you have to pick where to save it
 - Works best in Chrome; functionality is limited in Firefox, Safari, and other browsers
 
-Anthropic recently added a feature where you can [save Claude Artifacts as apps](https://claude.com/resources/articles/install-as-app). This is handy for an individual, but doesn’t really help you share your work with others.
+Ultimately, I think Anthropic should define and start using the `.claude` file format. This would be similar to HTML, but open in the Claude desktop app. Users could edit these files directly, ask AI to make edits, and perhaps get access to AI capabilities within the file. Then they could save and share with others, or turn them into a hosted artifact, etc. OpenAI could do the same thing with `.chat` or `.codex`.
 
-Ultimately, I think they should instead define and start using the `.claude` file format. This would be similar to HTML but open in the Claude app. Users could edit these files, ask AI to edit them, and perhaps get access to AI capabilities within the file, then save and share with others, or turn them into an Artifact to host, etc. OpenAI could do the same thing with `.chat` or `.codex`.
-
-In the meantime, you can use [`appfile.js`](appfile.js)! Or just ask your AI to implement something similar in your artifacts.
+In the meantime, you can use [`appfile.js`](appfile.js)! Or just ask your AI to implement something similar in your little local tools.
 
 ## Related reading and similar thinking
 
