@@ -414,6 +414,7 @@
     .pop.dark { color: #f2f2ef; border-color: rgba(255,255,255,.1); }
     .pop h2 { font-size: 14px; margin: 0 0 6px; }
     .pop p { margin: 0 0 10px; }
+    .pop a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
     .pop .env { opacity: .75; }
     .pop .actions { display: flex; gap: 8px; margin: 2px 0 12px; }
     .pop .actions button { color: inherit; background: transparent; border-color: currentColor; opacity: .85; }
@@ -425,6 +426,7 @@
       .dot { display: block; }
       button { padding: 4px 9px; }
       button.about { width: 26px; height: 26px; }
+      .wide { display: none; }
     }
   `;
 
@@ -444,7 +446,7 @@
           <div class="pop" role="dialog" aria-label="About this file" hidden>
             <h2>This is an "appfile" - a page you can save like a file</h2>
             <p>You can make changes to this page and save it, just like any other file on your computer. You can close it and reopen it later, make multiple copies, or send it to someone else.</p>
-            <p>For more details, visit this <a href="">about page</a> or the <a href="">Github repo.</a></p>
+            <p>For more details, visit the <a href="https://npilk.github.io/appfile/" target="_blank" rel="noopener">about page</a>.</p>
             <p class="env"></p>
             <div class="actions"><button class="saveas" hidden>Save As…</button></div>
           </div>
@@ -469,9 +471,9 @@
     root.addEventListener('keydown', e => { if (e.key === 'Escape' && !ui.pop.hidden) { setPop(false); ui.about.focus(); } });
     ui.saveas.hidden = !HAS_FS; // elsewhere the main button already saves a new copy
     ui.saveas.addEventListener('click', () => { setPop(false); save({ saveAs: true }); });
-    ui.env.textContent = HAS_FS
+    ui.env.innerHTML = HAS_FS
       ? 'In this browser, the first Save asks where to save the file. After that, changes will be saved automatically until you close the page. Click "Save As" (⇧⌘S) below to save a new copy.'
-      : 'This browser can\'t write to files directly, so the "Save to Downloads" button saves a new, updated copy of the file to your Downloads folder.';
+      : 'This browser can\'t write to files directly, so the "Save<span class="wide"> to Downloads</span>" button saves a new, updated copy of the file to your Downloads folder.';
 
     applyTheme();
     window.addEventListener('load', applyTheme); // stylesheets may finish loading after we mount
@@ -574,7 +576,8 @@
     ui.dot.title = text;
     ui.name.textContent = fileName();
     ui.name.title = fileName();
-    ui.save.textContent = HAS_FS ? 'Save' : 'Save to Downloads';
+    // On narrow screens the " to Downloads" part is hidden (here and in the popover) to keep the bar uncrowded.
+    ui.save.innerHTML = HAS_FS ? 'Save' : 'Save<span class="wide"> to Downloads</span>';
     ui.save.title = !HAS_FS ? 'Download an updated copy of this file (⌘S)'
       : fileHandle ? `Saving to ${fileHandle.name}` : 'Save this file (⌘S)';
   }
